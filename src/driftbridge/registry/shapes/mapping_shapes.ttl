@@ -1,0 +1,155 @@
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix db: <https://w3id.org/driftbridge/vocab#> .
+@prefix sssom: <https://w3id.org/sssom/> .
+@prefix prov: <http://www.w3.org/ns/prov#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+db:SemanticMappingShape
+    a sh:NodeShape ;
+    sh:targetClass db:SemanticMapping ;
+
+    sh:property [
+        sh:path db:mappingId ;
+        sh:datatype xsd:string ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:minLength 1 ;
+        sh:message "Mapping must declare a non-empty db:mappingId." ;
+    ] ;
+
+    sh:property [
+        sh:path db:version ;
+        sh:datatype xsd:integer ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:minInclusive 1 ;
+        sh:message "Mapping version must be an integer >= 1." ;
+    ] ;
+
+    sh:property [
+        sh:path sssom:subject_id ;
+        sh:nodeKind sh:IRI ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:message "Mapping must declare a valid sssom:subject_id IRI." ;
+    ] ;
+
+    sh:property [
+        sh:path sssom:object_id ;
+        sh:nodeKind sh:IRI ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:message "Mapping must declare a valid sssom:object_id IRI." ;
+    ] ;
+
+    sh:property [
+        sh:path sssom:predicate_id ;
+        sh:nodeKind sh:IRI ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:message "Mapping must declare a valid sssom:predicate_id IRI." ;
+    ] ;
+
+    sh:property [
+        sh:path sssom:confidence ;
+        sh:datatype xsd:double ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:minInclusive 0.0 ;
+        sh:maxInclusive 1.0 ;
+        sh:message "sssom:confidence must be in [0.0, 1.0]." ;
+    ] ;
+
+    sh:property [
+        sh:path db:sourceUnit ;
+        sh:datatype xsd:string ;
+        sh:minCount 1 ;
+        sh:minLength 1 ;
+        sh:message "Mapping must declare a non-empty UCUM db:sourceUnit." ;
+    ] ;
+
+    sh:property [
+        sh:path db:targetUnit ;
+        sh:datatype xsd:string ;
+        sh:minCount 1 ;
+        sh:minLength 1 ;
+        sh:message "Mapping must declare a non-empty UCUM db:targetUnit." ;
+    ] ;
+
+    sh:property [
+        sh:path db:sourceModelVersion ;
+        sh:datatype xsd:string ;
+        sh:minCount 1 ;
+        sh:minLength 1 ;
+        sh:message "Mapping must declare db:sourceModelVersion." ;
+    ] ;
+
+    sh:property [
+        sh:path db:targetModelVersion ;
+        sh:datatype xsd:string ;
+        sh:minCount 1 ;
+        sh:minLength 1 ;
+        sh:message "Mapping must declare db:targetModelVersion." ;
+    ] ;
+
+    sh:property [
+        sh:path db:transformExpr ;
+        sh:datatype xsd:string ;
+        sh:minCount 1 ;
+        sh:minLength 1 ;
+        sh:message "Mapping must declare a non-empty db:transformExpr." ;
+    ] ;
+
+    sh:property [
+        sh:path db:status ;
+        sh:in ( "ACTIVE" "SUSPECT" "QUARANTINED" "REPAIR_CANDIDATE" "PENDING_APPROVAL" "DEPRECATED" ) ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:message "db:status must be a valid MappingStatus enum value." ;
+    ] ;
+
+    sh:property [
+        sh:path db:impactLevel ;
+        sh:in ( "LOW" "MEDIUM" "HIGH" ) ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:message "db:impactLevel must be LOW, MEDIUM, or HIGH." ;
+    ] ;
+
+    sh:property [
+        sh:path prov:generatedAtTime ;
+        sh:datatype xsd:dateTime ;
+        sh:minCount 1 ;
+        sh:message "Mapping must record PROV-O prov:generatedAtTime." ;
+    ] ;
+
+    sh:property [
+        sh:path prov:wasAttributedTo ;
+        sh:datatype xsd:string ;
+        sh:minCount 1 ;
+        sh:minLength 1 ;
+        sh:message "Mapping must record PROV-O prov:wasAttributedTo." ;
+    ] ;
+
+    sh:sparql [
+        a sh:SPARQLConstraint ;
+        sh:message "Repaired ACTIVE mapping (version > 1) must include both db:evidenceScore and db:attestationId." ;
+        sh:prefixes [
+            sh:declare [
+                sh:prefix "db" ;
+                sh:namespace "https://w3id.org/driftbridge/vocab#"^^xsd:anyURI ;
+            ]
+        ] ;
+        sh:select """
+            SELECT $this
+            WHERE {
+                $this db:version ?ver ;
+                      db:status "ACTIVE" .
+                FILTER (?ver > 1)
+                FILTER (
+                    NOT EXISTS { $this db:evidenceScore ?score } ||
+                    NOT EXISTS { $this db:attestationId ?att }
+                )
+            }
+        """ ;
+    ] .
