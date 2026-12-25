@@ -88,14 +88,18 @@ class MappingRecord(BaseModel):
     previous_version_iri: str | None = Field(default=None)
 
     @property
+    def _iri_slug(self) -> str:
+        import re
+
+        return re.sub(r"[^A-Za-z0-9._-]", "_", self.mapping_id)
+
+    @property
     def resource_iri(self) -> str:
-        safe_id = self.mapping_id.replace(":", "_").replace("/", "_").replace("#", "_")
-        return f"https://w3id.org/driftbridge/mapping/{safe_id}/v{self.version}"
+        return f"https://w3id.org/driftbridge/mapping/{self._iri_slug}/v{self.version}"
 
     @property
     def graph_iri(self) -> str:
-        safe_id = self.mapping_id.replace(":", "_").replace("/", "_").replace("#", "_")
-        return f"https://w3id.org/driftbridge/graph/mapping/{safe_id}/v{self.version}"
+        return f"https://w3id.org/driftbridge/graph/mapping/{self._iri_slug}/v{self.version}"
 
 
 class SignalObservation(BaseModel):
