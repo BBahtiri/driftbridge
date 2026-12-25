@@ -267,3 +267,74 @@ def test_llm_ablation_baselines_run_end_to_end_with_mocked_anthropic() -> None:
     assert unc_res.corrupted_plans > 50
     assert unc_res.llm_calls == 1
     unconstrained_client.close()
+
+
+def test_llm_proposer_handles_explicit_null_fields_and_tracks_tokens_on_parse_failure() -> None:
+    """Audit regression: explicit JSON nulls must not coerce to 'None', and failed JSON parses still count billed tokens."""
+    # 1. Explicit JSON null values must fall back to current/attested fields, never literal "None"
+    null_transport = _make_mock_transport(
+        [
+            {
+                "transform_expr": "x",
+                "source_unit": "{units}/h",
+                "source_iri": None,
+                "sign_convention": None,
+                "boundary_definition": None,
+                "aggregation_window": None,
+                "source_model_version": None,
+                "rationale": None,
+            }
+        ]
+    )
+    client = AnthropicMessagesClient(api_key="test-key-redacted", transport=null_transport)
+    proposer = AnthropicLLMRepairProposer(client)
+    current = MappingRecord(
+        mapping_id="supplier:capacity",
+        source_iri="urn:supplier:capacity",
+        target_iri="urn:assembler:hourly_throughput",
+        source_unit="{units}/(8.h)",
+        target_unit="{units}/h",
+        transform_expr="x / 8.0",
+    )
+    att = sign_attestation(
+        agent_id="urn:agent:supplier",
+        iri="urn:supplier:capacity",
+        model_version="1.0.0",
+        disclosed_fields={"unit": "{units}/h"},
+        disclosure_cost=1,
+        nonce="nonce-null",
+        signing_secret="secret-123",
+    )
+    candidate = proposer.propose(current, att, [], baseline=None)
+    assert candidate.proposed_record.source_iri == "urn:supplier:capacity"
+    assert candidate.proposed_record.sign_convention == current.sign_convention
+    assert candidate.proposed_record.boundary_definition == current.boundary_definition
+    assert candidate.proposed_record.aggregation_window == current.aggregation_window
+    assert candidate.proposed_record.source_model_version == "1.0.0"
+    client.close()
+
+    # 2. Malformed non-JSON response still records billed API tokens & call count on proposer
+    def bad_json_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_bad",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-haiku-5-5",
+                "content": [{"type": "text", "text": "Sorry, I cannot produce JSON right now."}],
+                "usage": {"input_tokens": 210, "output_tokens": 45},
+            },
+        )
+
+    bad_client = AnthropicMessagesClient(
+        api_key="test-key-redacted",
+        transport=httpx.MockTransport(bad_json_handler),
+    )
+    bad_proposer = AnthropicLLMRepairProposer(bad_client)
+    with pytest.raises(ValueError, match="valid JSON object"):
+        bad_proposer.propose(current, att, [], baseline=None)
+    assert bad_proposer.total_calls == 1
+    assert bad_proposer.total_input_tokens == 210
+    assert bad_proposer.total_output_tokens == 45
+    bad_client.close()

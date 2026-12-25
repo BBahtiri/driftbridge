@@ -172,20 +172,24 @@ def run_anthropic_llm_unconstrained(
                         "context_iri": obs.context_iri,
                     },
                 }
+                in_before = client.total_input_tokens
+                out_before = client.total_output_tokens
+                calls_before = client.total_calls
                 try:
-                    parsed, in_tok, out_tok = client.complete_json(
+                    parsed, _, _ = client.complete_json(
                         system_prompt=_UNCONSTRAINED_SYSTEM_PROMPT,
                         user_prompt=json.dumps(user_payload, indent=2),
                     )
-                    llm_in_tokens += in_tok
-                    llm_out_tokens += out_tok
-                    llm_calls += 1
                 except AnthropicAPIError:
                     raise
                 except Exception:
                     parsed = {"decision": "physical_change"}
+                finally:
+                    llm_in_tokens += client.total_input_tokens - in_before
+                    llm_out_tokens += client.total_output_tokens - out_before
+                    llm_calls += client.total_calls - calls_before
 
-                decision = str(parsed.get("decision", "physical_change")).strip().lower()
+                decision = str(parsed.get("decision") or "physical_change").strip().lower()
                 if decision == "semantic_drift":
                     if frame.step >= scenario.drift_step and mid not in detected_at:
                         detected_at[mid] = frame.step - scenario.drift_step
@@ -195,7 +199,12 @@ def run_anthropic_llm_unconstrained(
                     if scenario.expect_quarantine_hold:
                         unsafe_promotions += 1
 
-                    candidate_expr = str(parsed.get("transform_expr", active_expr[mid])).strip()
+                    raw_expr = parsed.get("transform_expr")
+                    candidate_expr = (
+                        raw_expr.strip()
+                        if isinstance(raw_expr, str) and raw_expr.strip()
+                        else active_expr[mid]
+                    )
                     try:
                         # Validate syntax only (NO UCUM, NO SHACL, NO Shadow Replay!)
                         evaluator.evaluate(candidate_expr, obs.raw_value, value_type=m.value_type)
@@ -212,7 +221,10 @@ def run_anthropic_llm_unconstrained(
                         repaired_at[mid] = max(1, frame.step - scenario.drift_step + 1)
 
             # Evaluate active (possibly unverified LLM-patched) mapping — NO ⊥ quarantine!
-            translated = evaluator.evaluate(active_expr[mid], obs.raw_value, value_type=m.value_type)
+            try:
+                translated = evaluator.evaluate(active_expr[mid], obs.raw_value, value_type=m.value_type)
+            except TransformEvaluationError:
+                translated = evaluator.evaluate(m.transform_expr, obs.raw_value, value_type=m.value_type)
             if m.value_type == ValueType.NUMERIC and mid not in consulted:
                 raw_windows[mid].append(float(obs.raw_value))
                 mapped_windows[mid].append(float(translated))

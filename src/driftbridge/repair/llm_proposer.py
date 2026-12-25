@@ -54,6 +54,14 @@ def load_anthropic_api_key(env_path: Path | None = None) -> str | None:
     return None
 
 
+def _str_field(parsed: dict[str, Any], key: str, fallback: str) -> str:
+    """Return a non-empty stripped string from `parsed[key]`, falling back cleanly on None/blank."""
+    val = parsed.get(key)
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    return fallback
+
+
 def _extract_json_object(text: str) -> dict[str, Any]:
     """Parse a JSON object from LLM text, tolerating fenced markdown or surrounding prose."""
     stripped = text.strip()
@@ -66,16 +74,22 @@ def _extract_json_object(text: str) -> dict[str, Any]:
 
     fence_match = _JSON_FENCE_RE.search(stripped)
     if fence_match:
-        parsed = json.loads(fence_match.group(1))
-        if isinstance(parsed, dict):
-            return parsed
+        try:
+            parsed = json.loads(fence_match.group(1))
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
 
     start = stripped.find("{")
     end = stripped.rfind("}")
     if start != -1 and end > start:
-        parsed = json.loads(stripped[start : end + 1])
-        if isinstance(parsed, dict):
-            return parsed
+        try:
+            parsed = json.loads(stripped[start : end + 1])
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
     raise ValueError("Anthropic response did not contain a valid JSON object.")
 
 
@@ -286,50 +300,57 @@ class AnthropicLLMRepairProposer:
             "recent_observations": obs_payload,
         }
 
-        parsed, in_tok, out_tok = self._client.complete_json(
-            system_prompt=_PROPOSER_SYSTEM_PROMPT,
-            user_prompt=json.dumps(prompt_data, indent=2),
-        )
-        self.total_input_tokens += in_tok
-        self.total_output_tokens += out_tok
-        self.total_calls += 1
+        in_before = self._client.total_input_tokens
+        out_before = self._client.total_output_tokens
+        calls_before = self._client.total_calls
+        try:
+            parsed, _, _ = self._client.complete_json(
+                system_prompt=_PROPOSER_SYSTEM_PROMPT,
+                user_prompt=json.dumps(prompt_data, indent=2),
+            )
+        finally:
+            self.total_input_tokens += self._client.total_input_tokens - in_before
+            self.total_output_tokens += self._client.total_output_tokens - out_before
+            self.total_calls += self._client.total_calls - calls_before
 
         disclosed = attestation.disclosed_fields
-        transform_expr = str(parsed.get("transform_expr", current.transform_expr)).strip()
-        source_unit = str(parsed.get("source_unit", disclosed.get("unit", current.source_unit))).strip()
-        source_iri = str(
-            parsed.get(
-                "source_iri",
-                disclosed.get("iri_canonical", current.source_iri)
-                if current.value_type == ValueType.CATEGORICAL
-                else current.source_iri,
-            )
-        ).strip()
-        expected_ctx = parsed.get("expected_context_iri", current.expected_context_iri)
+        transform_expr = _str_field(parsed, "transform_expr", current.transform_expr)
+        source_unit = _str_field(
+            parsed, "source_unit", disclosed.get("unit", current.source_unit)
+        )
+        default_iri = (
+            disclosed.get("iri_canonical", current.source_iri)
+            if current.value_type == ValueType.CATEGORICAL
+            else current.source_iri
+        )
+        source_iri = _str_field(parsed, "source_iri", default_iri)
+        raw_ctx = parsed.get("expected_context_iri", current.expected_context_iri)
+        expected_ctx: str | None = (
+            raw_ctx.strip() if isinstance(raw_ctx, str) and raw_ctx.strip() else None
+        )
         if current.value_type == ValueType.CATEGORICAL and not expected_ctx:
             expected_ctx = source_iri
-        sign_conv = str(
-            parsed.get("sign_convention", disclosed.get("sign_convention", current.sign_convention))
-        ).strip()
-        boundary = str(
-            parsed.get(
-                "boundary_definition",
-                disclosed.get("boundary_definition", current.boundary_definition),
-            )
-        ).strip()
-        agg_win = str(
-            parsed.get(
-                "aggregation_window",
-                disclosed.get("aggregation_window", current.aggregation_window),
-            )
-        ).strip()
-        model_ver = str(
-            parsed.get(
-                "source_model_version",
-                disclosed.get("model_version", attestation.model_version),
-            )
-        ).strip()
-        rationale = str(parsed.get("rationale", "Proposed by Anthropic LLM proposer.")).strip()
+        sign_conv = _str_field(
+            parsed,
+            "sign_convention",
+            disclosed.get("sign_convention", current.sign_convention),
+        )
+        boundary = _str_field(
+            parsed,
+            "boundary_definition",
+            disclosed.get("boundary_definition", current.boundary_definition),
+        )
+        agg_win = _str_field(
+            parsed,
+            "aggregation_window",
+            disclosed.get("aggregation_window", current.aggregation_window),
+        )
+        model_ver = _str_field(
+            parsed,
+            "source_model_version",
+            disclosed.get("model_version", attestation.model_version),
+        )
+        rationale = _str_field(parsed, "rationale", "Proposed by Anthropic LLM proposer.")
 
         proposed = MappingRecord.model_validate(
             current.model_dump()
