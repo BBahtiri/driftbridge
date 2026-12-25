@@ -24,7 +24,11 @@ from driftbridge.benchmark.scenarios import DriftScenario
 from driftbridge.core.models import ValueType
 from driftbridge.core.sentinel import is_unknown
 from driftbridge.core.transforms import SafeTransformEvaluator, TransformEvaluationError
-from driftbridge.repair.llm_proposer import AnthropicLLMRepairProposer, AnthropicMessagesClient
+from driftbridge.repair.llm_proposer import (
+    AnthropicAPIError,
+    AnthropicLLMRepairProposer,
+    AnthropicMessagesClient,
+)
 
 _UNCONSTRAINED_SYSTEM_PROMPT = """\
 You are an autonomous LLM data-integration monitor evaluating a suspected telemetry anomaly
@@ -176,6 +180,8 @@ def run_anthropic_llm_unconstrained(
                     llm_in_tokens += in_tok
                     llm_out_tokens += out_tok
                     llm_calls += 1
+                except AnthropicAPIError:
+                    raise
                 except Exception:
                     parsed = {"decision": "physical_change"}
 

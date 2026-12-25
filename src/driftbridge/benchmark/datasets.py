@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import math
 from pathlib import Path
 
 import numpy as np
@@ -32,9 +33,11 @@ def load_telemetry_csv_or_synthetic(
                     if k == "timestamp" or v is None or not v.strip():
                         continue
                     try:
-                        parsed[k] = float(v)
+                        val = float(v)
                     except ValueError:
                         continue
+                    if math.isfinite(val):
+                        parsed[k] = val
                 if parsed:
                     rows.append(parsed)
         if rows:

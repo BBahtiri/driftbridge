@@ -62,6 +62,8 @@ class SammAspectAdapter:
         namespace, version, _ = self.parse_samm_urn(aspect_urn)
         prop = payload["properties"][property_name]
         raw = prop["value"]
+        if isinstance(raw, bool):
+            raise TypeError(f"Boolean value not supported for SAMM property {property_name!r}.")
         typed_raw: float | str = raw if isinstance(raw, str) else float(raw)
         unit = str(prop["unit"]) if (include_unit_tag and "unit" in prop) else None
 

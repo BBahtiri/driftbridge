@@ -36,6 +36,9 @@ def _make_mock_transport(responses: list[dict[str, object]]) -> httpx.MockTransp
         assert request.url.path == "/v1/messages"
         assert request.headers.get("anthropic-version") == "2023-06-01"
         assert request.headers.get("x-api-key") == "test-key-redacted"
+        req_body = json.loads(request.content.decode("utf-8"))
+        assert "temperature" not in req_body
+        assert req_body["max_tokens"] >= 2048
         idx = min(call_idx["n"], len(responses) - 1)
         call_idx["n"] += 1
         payload = responses[idx]

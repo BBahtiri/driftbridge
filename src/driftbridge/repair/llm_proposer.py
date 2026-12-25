@@ -79,6 +79,14 @@ def _extract_json_object(text: str) -> dict[str, Any]:
     raise ValueError("Anthropic response did not contain a valid JSON object.")
 
 
+class AnthropicAPIError(RuntimeError):
+    """Non-retryable Anthropic Messages API HTTP error (never includes the API key)."""
+
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
 class AnthropicMessagesClient:
     """Minimal httpx client for Anthropic's `/v1/messages` API with token & latency tracking."""
 
@@ -88,8 +96,10 @@ class AnthropicMessagesClient:
         *,
         model: str = DEFAULT_ANTHROPIC_MODEL,
         base_url: str = "https://api.anthropic.com",
-        timeout_s: float = 30.0,
-        max_tokens: int = 512,
+        timeout_s: float = 45.0,
+        max_tokens: int = 4096,
+        temperature: float | None = None,
+        disable_thinking: bool = False,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         if not api_key or not api_key.strip():
@@ -97,6 +107,8 @@ class AnthropicMessagesClient:
         self._api_key = api_key.strip()
         self.model = model
         self.max_tokens = max_tokens
+        self.temperature = temperature
+        self.disable_thinking = disable_thinking
         self.total_input_tokens: int = 0
         self.total_output_tokens: int = 0
         self.total_calls: int = 0
@@ -131,14 +143,18 @@ class AnthropicMessagesClient:
         user_prompt: str,
         max_retries: int = 2,
     ) -> tuple[dict[str, Any], int, int]:
-        """Call `/v1/messages` with temperature=0.0 and return `(json_obj, input_tokens, output_tokens)`."""
-        payload = {
+        """Call `/v1/messages` and return `(json_obj, input_tokens, output_tokens)`."""
+        payload: dict[str, Any] = {
             "model": self.model,
             "max_tokens": self.max_tokens,
-            "temperature": 0.0,
             "system": system_prompt,
             "messages": [{"role": "user", "content": user_prompt}],
         }
+        if self.temperature is not None:
+            payload["temperature"] = self.temperature
+        if self.disable_thinking:
+            payload["thinking"] = {"type": "disabled"}
+
         last_err: Exception | None = None
         for attempt in range(max_retries + 1):
             t0 = time.perf_counter()
@@ -172,8 +188,16 @@ class AnthropicMessagesClient:
             except httpx.HTTPStatusError as exc:
                 # Never leak headers or API key in error messages
                 status_code = exc.response.status_code
-                raise RuntimeError(
-                    f"Anthropic Messages API returned HTTP {status_code} for model {self.model!r}."
+                detail = ""
+                try:
+                    err_json = exc.response.json()
+                    detail = str(err_json.get("error", {}).get("message", "")).strip()
+                except Exception:
+                    detail = ""
+                suffix = f" ({detail})" if detail else ""
+                raise AnthropicAPIError(
+                    status_code,
+                    f"Anthropic Messages API returned HTTP {status_code} for model {self.model!r}{suffix}.",
                 ) from None
         raise RuntimeError(f"Anthropic API request failed after retries: {last_err}")
 
