@@ -1,4 +1,4 @@
-"""Sliding-window stream state and deterministic metadata/schema/IRI watches."""
+"""Sliding-window stream state, CUSUM residual accumulators, and deterministic metadata/IRI watches."""
 
 from __future__ import annotations
 
@@ -13,13 +13,16 @@ from driftbridge.core.models import BaselineSnapshot, MappingRecord, SignalObser
 
 @dataclass
 class MappingStreamBuffer:
-    """Maintains bounded rolling baseline buffers for one mapping_id."""
+    """Maintains bounded rolling baseline buffers and CUSUM cross-signal accumulators for one mapping_id."""
 
     mapping_id: str
     window_size: int = 20
     raw_values: deque[float] = field(default_factory=deque)
     mapped_values: deque[float] = field(default_factory=deque)
     ref_ratios: dict[str, deque[float]] = field(default_factory=dict)
+    anchor_ref_ratios: dict[str, tuple[float, float]] = field(default_factory=dict)
+    cusum_pos: dict[str, float] = field(default_factory=dict)
+    cusum_neg: dict[str, float] = field(default_factory=dict)
     frozen_snapshot: BaselineSnapshot | None = None
 
     def append(self, raw_val: float, mapped_val: float, refs: dict[str, float]) -> None:
@@ -41,6 +44,20 @@ class MappingStreamBuffer:
             if len(buf) > self.window_size:
                 buf.popleft()
 
+    def lock_anchors_if_ready(self, min_points: int) -> None:
+        """Anchor initial healthy cross-signal ratio statistics so slow creeping drift cannot erode baseline."""
+        for ref_name, buf in self.ref_ratios.items():
+            if len(buf) >= min_points and ref_name not in self.anchor_ref_ratios:
+                arr = np.asarray(buf, dtype=float)
+                med = float(np.median(arr))
+                mad = float(np.median(np.abs(arr - med)))
+                sigma = max(1.4826 * mad, 0.015 * abs(med), 1e-6)
+                self.anchor_ref_ratios[ref_name] = (med, sigma)
+
+    def reset_cusum(self) -> None:
+        self.cusum_pos.clear()
+        self.cusum_neg.clear()
+
     def build_snapshot(self) -> BaselineSnapshot | None:
         if not self.mapped_values:
             return None
@@ -48,9 +65,18 @@ class MappingStreamBuffer:
         med = float(np.median(arr))
         mad = float(np.median(np.abs(arr - med)))
         ratios: dict[str, float] = {}
+        sigmas: dict[str, float] = {}
         for ref_name, buf in self.ref_ratios.items():
-            if buf:
-                ratios[ref_name] = float(np.median(np.asarray(buf, dtype=float)))
+            if ref_name in self.anchor_ref_ratios:
+                r_med, r_sig = self.anchor_ref_ratios[ref_name]
+                ratios[ref_name] = r_med
+                sigmas[ref_name] = r_sig
+            elif buf:
+                r_arr = np.asarray(buf, dtype=float)
+                r_med = float(np.median(r_arr))
+                r_mad = float(np.median(np.abs(r_arr - r_med)))
+                ratios[ref_name] = r_med
+                sigmas[ref_name] = max(1.4826 * r_mad, 0.015 * abs(r_med), 1e-6)
 
         if np.all(arr > 1e-6):
             sign: int | None = 1
@@ -67,6 +93,7 @@ class MappingStreamBuffer:
             mapped_min=float(np.min(arr)),
             mapped_max=float(np.max(arr)),
             ref_ratios=ratios,
+            ref_ratio_sigmas=sigmas,
             baseline_sign=sign,
         )
 
@@ -98,17 +125,16 @@ def check_deterministic_metadata(
         and obs.context_iri is not None
         and obs.context_iri != mapping.expected_context_iri
     ):
-            reasons.append(
-                f"JSON-LD/NGSI-LD @context IRI collision: expected {mapping.expected_context_iri!r}, "
-                f"observed {obs.context_iri!r}."
-            )
-            scopes.extend(["iri_canonical", "model_version"])
+        reasons.append(
+            f"JSON-LD/NGSI-LD @context IRI collision: expected {mapping.expected_context_iri!r}, "
+            f"observed {obs.context_iri!r}."
+        )
+        scopes.extend(["iri_canonical", "model_version"])
     if obs.source_iri != mapping.source_iri:
         reasons.append(
             f"Source IRI changed: expected {mapping.source_iri!r}, observed {obs.source_iri!r}."
         )
         scopes.extend(["iri_canonical", "model_version"])
 
-    # Deduplicate scopes preserving priority order
     dedup_scopes = list(dict.fromkeys(scopes))
     return (len(reasons) > 0, reasons, dedup_scopes)

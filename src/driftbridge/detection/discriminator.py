@@ -1,4 +1,4 @@
-"""R3: Cross-signal drift detector discriminating semantic drift from physical disruptions."""
+"""R3: Cross-signal drift detector with adaptive noise floor & CUSUM creeping-drift monitoring."""
 
 from __future__ import annotations
 
@@ -27,12 +27,13 @@ class DetectionResult(BaseModel):
     z_score: float = 0.0
     ratio_shift: float = 0.0
     cross_signal_divergence: float | None = None
+    cusum_stat: float = 0.0
     deterministic_trigger: bool = False
     recommended_scopes: list[str] = Field(default_factory=list)
 
 
 class CrossSignalDriftDetector:
-    """Combines metadata watches, robust change-point stats, and cross-signal physical consistency."""
+    """Combines metadata watches, robust change-points, adaptive cross-signal noise floors, and CUSUM."""
 
     def __init__(
         self,
@@ -40,11 +41,15 @@ class CrossSignalDriftDetector:
         z_threshold: float = 4.0,
         ratio_divergence_tol: float = 0.12,
         min_baseline_points: int = 8,
+        cusum_slack: float = 0.85,
+        cusum_threshold: float = 8.5,
     ) -> None:
         self._window_size = window_size
         self._z_threshold = z_threshold
         self._ratio_divergence_tol = ratio_divergence_tol
         self._min_baseline_points = min_baseline_points
+        self._cusum_slack = cusum_slack
+        self._cusum_threshold = cusum_threshold
         self._buffers: dict[str, MappingStreamBuffer] = {}
         self._evaluator = SafeTransformEvaluator()
 
@@ -62,14 +67,16 @@ class CrossSignalDriftDetector:
         return buf.frozen_snapshot or buf.build_snapshot()
 
     def rebaseline(self, mapping_id: str, preserve_mapped_baseline: bool = True) -> None:
-        """Reset raw buffers after mapping promotion while optionally keeping semantic mapped baseline."""
+        """Reset raw buffers and CUSUM state after mapping promotion."""
         buf = self._buffers.get(mapping_id)
         if buf is None:
             return
         buf.raw_values = deque()
+        buf.reset_cusum()
         if not preserve_mapped_baseline:
             buf.mapped_values = deque()
             buf.ref_ratios = {}
+            buf.anchor_ref_ratios = {}
         buf.frozen_snapshot = None
 
     def observe(self, mapping: MappingRecord, obs: SignalObservation) -> DetectionResult:
@@ -88,7 +95,7 @@ class CrossSignalDriftDetector:
                 recommended_scopes=det_scopes,
             )
 
-        # Explicit value-type compatibility check (Critical #3: fail closed on type mismatch)
+        # Explicit value-type compatibility check (fail closed on type mismatch)
         is_str_val = isinstance(obs.raw_value, str)
         if mapping.value_type == ValueType.NUMERIC and is_str_val:
             if buf.frozen_snapshot is None:
@@ -141,6 +148,10 @@ class CrossSignalDriftDetector:
                 recommended_scopes=["unit", "time_base"],
             )
 
+        # Lock anchored cross-signal statistics once warmup window is mature
+        anchor_min = max(self._min_baseline_points, min(self._window_size, 18))
+        buf.lock_anchors_if_ready(anchor_min)
+
         snap = buf.frozen_snapshot or buf.build_snapshot()
         if snap is None or snap.sample_count < self._min_baseline_points:
             buf.append(raw_val, mapped_val, obs.reference_signals)
@@ -165,23 +176,42 @@ class CrossSignalDriftDetector:
             )
         )
 
-        # Check cross-signal physical consistency across all finite shared reference signals
+        # Channel 3: Cross-signal physical consistency with adaptive noise floor + two-sided CUSUM
         divergences: list[float] = []
+        effective_tols: list[float] = []
+        cusum_stats: list[float] = []
         ref_sign_flipped = False
+
         for ref_name, ref_val in obs.reference_signals.items():
             if not math.isfinite(ref_val) or abs(ref_val) < 1e-6 or ref_name not in snap.ref_ratios:
                 continue
             r_base = snap.ref_ratios[ref_name]
             if not math.isfinite(r_base) or abs(r_base) < 1e-6:
                 continue
+            r_sigma = snap.ref_ratio_sigmas.get(ref_name, max(0.015 * abs(r_base), 1e-6))
             r_now = mapped_val / ref_val
             div = abs(r_now - r_base) / max(abs(r_base), 1e-6)
             divergences.append(div)
-            # Detect if mapped sign flipped relative to reference signal (works even if baseline_sign is None!)
+
+            # Adaptive single-step tolerance scales cleanly with observed baseline sensor jitter
+            rel_sigma = r_sigma / max(abs(r_base), 1e-6)
+            eff_tol = max(self._ratio_divergence_tol, 4.5 * rel_sigma)
+            effective_tols.append(eff_tol)
+
+            # Two-sided Page-Hinkley / CUSUM detects persistent directional creeping drift
+            signed_z = (r_now - r_base) / max(r_sigma, 1e-6)
+            c_pos = max(0.0, buf.cusum_pos.get(ref_name, 0.0) + signed_z - self._cusum_slack)
+            c_neg = max(0.0, buf.cusum_neg.get(ref_name, 0.0) - signed_z - self._cusum_slack)
+            buf.cusum_pos[ref_name] = c_pos
+            buf.cusum_neg[ref_name] = c_neg
+            cusum_stats.append(max(c_pos, c_neg))
+
             if (r_base > 0 and r_now < 0) or (r_base < 0 and r_now > 0):
                 ref_sign_flipped = True
 
         max_div = max(divergences) if divergences else None
+        max_eff_tol = max(effective_tols) if effective_tols else self._ratio_divergence_tol
+        max_cusum = max(cusum_stats) if cusum_stats else 0.0
 
         # Explicit sign-convention flip check (S09 & bidirectional zero-crossing streams)
         if (sign_flipped and (not divergences or ref_sign_flipped)) or ref_sign_flipped:
@@ -197,14 +227,33 @@ class CrossSignalDriftDetector:
                 z_score=z_score,
                 ratio_shift=ratio_shift,
                 cross_signal_divergence=max_div,
+                cusum_stat=max_cusum,
                 recommended_scopes=["sign_convention", "unit"],
+            )
+
+        # Persistent directional creeping-drift check via CUSUM (catches sub-threshold gradual drift!)
+        if max_cusum >= self._cusum_threshold and (max_div is None or max_div >= 0.04):
+            if buf.frozen_snapshot is None:
+                buf.frozen_snapshot = snap
+            return DetectionResult(
+                classification=DriftClassification.DRIFT_CONFIRMED,
+                mapping_id=mapping.mapping_id,
+                reasons=[
+                    f"Gradual creeping semantic drift confirmed via cross-signal CUSUM "
+                    f"(cusum={max_cusum:.2f} >= {self._cusum_threshold:.2f}, divergence={max_div or 0.0:.2%})."
+                ],
+                z_score=z_score,
+                ratio_shift=ratio_shift,
+                cross_signal_divergence=max_div,
+                cusum_stat=max_cusum,
+                recommended_scopes=["unit", "time_base"],
             )
 
         univariate_anomalous = z_score >= self._z_threshold and ratio_shift >= 0.12
 
         if not univariate_anomalous:
-            # Even if univariate shift is mild, a sharp cross-signal divergence flags drift
-            if max_div is not None and max_div > max(self._ratio_divergence_tol * 1.5, 0.20):
+            # Sharp cross-signal divergence beyond adaptive tolerance flags drift even on mild univariate shift
+            if max_div is not None and max_div > max(max_eff_tol * 1.35, 0.20):
                 if buf.frozen_snapshot is None:
                     buf.frozen_snapshot = snap
                 return DetectionResult(
@@ -212,11 +261,12 @@ class CrossSignalDriftDetector:
                     mapping_id=mapping.mapping_id,
                     reasons=[
                         f"Cross-signal invariant ratio diverged by {max_div:.2%} "
-                        f"(mapped={mapped_val:.3g})."
+                        f"(tol={max_eff_tol:.2%}, mapped={mapped_val:.3g})."
                     ],
                     z_score=z_score,
                     ratio_shift=ratio_shift,
                     cross_signal_divergence=max_div,
+                    cusum_stat=max_cusum,
                     recommended_scopes=["unit", "time_base"],
                 )
             buf.append(raw_val, mapped_val, obs.reference_signals)
@@ -226,23 +276,24 @@ class CrossSignalDriftDetector:
                 z_score=z_score,
                 ratio_shift=ratio_shift,
                 cross_signal_divergence=max_div,
+                cusum_stat=max_cusum,
             )
 
-        # Channel 3: Cross-signal physical consistency discriminator
+        # Cross-signal physical consistency discriminator (using adaptive noise floor)
         if max_div is not None:
-            if max_div <= self._ratio_divergence_tol:
-                # Physical reference moved in lockstep -> genuine operational disruption / ramp!
+            if max_div <= max_eff_tol:
                 return DetectionResult(
                     classification=DriftClassification.PHYSICAL_DISRUPTION,
                     mapping_id=mapping.mapping_id,
                     reasons=[
                         f"Correlated physical disruption/regime shift (z={z_score:.2f}, "
                         f"ratio_shift={ratio_shift:.2%}, cross_signal_divergence={max_div:.2%} "
-                        f"<= {self._ratio_divergence_tol:.2%}); semantic mapping remains valid."
+                        f"<= adaptive_tol={max_eff_tol:.2%}); semantic mapping remains valid."
                     ],
                     z_score=z_score,
                     ratio_shift=ratio_shift,
                     cross_signal_divergence=max_div,
+                    cusum_stat=max_cusum,
                 )
             if buf.frozen_snapshot is None:
                 buf.frozen_snapshot = snap
@@ -252,11 +303,12 @@ class CrossSignalDriftDetector:
                 reasons=[
                     f"Unannounced semantic drift confirmed: univariate shift "
                     f"(z={z_score:.2f}, ratio_shift={ratio_shift:.2%}) contradicts steady "
-                    f"physical reference signals (divergence={max_div:.2%})."
+                    f"physical reference signals (divergence={max_div:.2%} > adaptive_tol={max_eff_tol:.2%})."
                 ],
                 z_score=z_score,
                 ratio_shift=ratio_shift,
                 cross_signal_divergence=max_div,
+                cusum_stat=max_cusum,
                 recommended_scopes=["unit", "time_base"],
             )
 
@@ -272,5 +324,6 @@ class CrossSignalDriftDetector:
             ],
             z_score=z_score,
             ratio_shift=ratio_shift,
+            cusum_stat=max_cusum,
             recommended_scopes=["unit", "time_base"],
         )
