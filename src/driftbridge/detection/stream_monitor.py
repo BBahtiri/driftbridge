@@ -51,8 +51,11 @@ class MappingStreamBuffer:
                 arr = np.asarray(buf, dtype=float)
                 med = float(np.median(arr))
                 mad = float(np.median(np.abs(arr - med)))
-                sigma = max(1.4826 * mad, 0.015 * abs(med), 1e-6)
+                std = float(np.std(arr, ddof=1)) if len(arr) > 1 else 0.0
+                sigma = max(1.4826 * mad, std, 0.015 * abs(med), 1e-6)
                 self.anchor_ref_ratios[ref_name] = (med, sigma)
+                self.cusum_pos[ref_name] = 0.0
+                self.cusum_neg[ref_name] = 0.0
 
     def reset_cusum(self) -> None:
         self.cusum_pos.clear()
@@ -75,8 +78,9 @@ class MappingStreamBuffer:
                 r_arr = np.asarray(buf, dtype=float)
                 r_med = float(np.median(r_arr))
                 r_mad = float(np.median(np.abs(r_arr - r_med)))
+                r_std = float(np.std(r_arr, ddof=1)) if len(r_arr) > 1 else 0.0
                 ratios[ref_name] = r_med
-                sigmas[ref_name] = max(1.4826 * r_mad, 0.015 * abs(r_med), 1e-6)
+                sigmas[ref_name] = max(1.4826 * r_mad, r_std, 0.015 * abs(r_med), 1e-6)
 
         if np.all(arr > 1e-6):
             sign: int | None = 1

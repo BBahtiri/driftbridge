@@ -121,3 +121,26 @@ def test_high_noise_physical_outage_does_not_false_alarm() -> None:
             DriftClassification.HEALTHY,
             DriftClassification.PHYSICAL_DISRUPTION,
         ), f"False alarm on noisy physical outage at step {step}: {res.reasons}"
+
+
+def test_multiseed_high_noise_negative_controls_zero_false_alarms() -> None:
+    """S17 & S18 across 5 seeds each (including 1117 & 2118) MUST achieve 0% false alarms."""
+    from driftbridge.benchmark.federation import generate_scenario_trace
+    from driftbridge.benchmark.scenarios import ALL_SCENARIOS
+
+    for scenario_id in (
+        "S17_high_noise_physical_outage_neg",
+        "S18_high_noise_demand_surge_neg",
+    ):
+        scenario = next(s for s in ALL_SCENARIOS if s.scenario_id == scenario_id)
+        mapping = scenario.streams[0].initial_mapping
+        for offset in range(5):
+            seed = scenario.seed + offset * 1000
+            trace = generate_scenario_trace(scenario, seed_override=seed)
+            detector = CrossSignalDriftDetector()
+            for frame in trace:
+                res = detector.observe(mapping, frame.observations[mapping.mapping_id])
+                assert res.classification in (
+                    DriftClassification.HEALTHY,
+                    DriftClassification.PHYSICAL_DISRUPTION,
+                ), f"False alarm on {scenario_id} seed={seed} step={frame.step}: {res.reasons}"
