@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import uuid
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal, Protocol, runtime_checkable
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 def utc_now() -> datetime:
@@ -58,6 +59,21 @@ class DriftClassification(StrEnum):
     PHYSICAL_DISRUPTION = "PHYSICAL_DISRUPTION"
 
 
+_IRI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+_IRI_FORBIDDEN_RE = re.compile(r'[\x00-\x20<>"{}|^`\\]')
+
+
+def validate_iri(value: str) -> str:
+    """Strictly validate an RFC 3987 / Turtle IRIREF string to prevent RDF/Turtle injection."""
+    if not isinstance(value, str) or not value:
+        raise ValueError("IRI must be a non-empty string.")
+    if not _IRI_SCHEME_RE.match(value):
+        raise ValueError(f"IRI must begin with a valid scheme (e.g. https:, urn:): {value!r}")
+    if _IRI_FORBIDDEN_RE.search(value):
+        raise ValueError(f"IRI contains illegal RFC 3987 / Turtle IRIREF character(s): {value!r}")
+    return value
+
+
 class MappingRecord(BaseModel):
     """Versioned SSSOM + RDF 1.2 + PROV-O semantic mapping record."""
 
@@ -87,10 +103,18 @@ class MappingRecord(BaseModel):
     created_by: str = Field(default="system", min_length=1)
     previous_version_iri: str | None = Field(default=None)
 
+    @field_validator("source_iri", "target_iri", "predicate_iri")
+    @classmethod
+    def _validate_required_iris(cls, v: str) -> str:
+        return validate_iri(v)
+
+    @field_validator("expected_context_iri", "previous_version_iri")
+    @classmethod
+    def _validate_optional_iris(cls, v: str | None) -> str | None:
+        return None if v is None else validate_iri(v)
+
     @property
     def _iri_slug(self) -> str:
-        import re
-
         return re.sub(r"[^A-Za-z0-9._-]", "_", self.mapping_id)
 
     @property

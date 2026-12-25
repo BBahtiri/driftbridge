@@ -158,6 +158,20 @@ class UcumValidator:
                 message=f"Unsafe or invalid transform expression: {exc}",
             )
 
+        if not self._evaluator.is_affine(transform_expr):
+            return UcumValidationResult(
+                valid=False,
+                mode=mode,
+                source_unit=source_unit,
+                target_unit=target_unit,
+                dimensionality_match=False,
+                numerical_match=False,
+                message=(
+                    f"Non-affine transform expression rejected by UCUM gate: {transform_expr!r} "
+                    "(only degree <= 1 affine expressions with constant divisors are permitted)."
+                ),
+            )
+
         dim_ok = self._check_dimensionality(source_unit, target_unit)
         if not dim_ok:
             return UcumValidationResult(
@@ -170,8 +184,8 @@ class UcumValidator:
                 message=f"Dimensionality mismatch between {source_unit!r} and {target_unit!r}.",
             )
 
-        # Evaluate two probe points to verify both linear scaling and affine offsets (e.g. °F -> °C)
-        probes = (10.0, 100.0)
+        # Evaluate 4 non-collinear probe points to verify affine scale & offset accurately
+        probes = (-7.5, 0.0, 10.0, 100.0)
         expected_vals: list[float] = []
         actual_vals: list[float] = []
         try:

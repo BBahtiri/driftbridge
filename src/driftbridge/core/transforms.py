@@ -1,4 +1,4 @@
-"""AST-sandboxed semantic transform evaluator (zero eval() usage)."""
+"""AST-sandboxed semantic transform evaluator with affine degree checking (zero eval() usage)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from driftbridge.core.models import ValueType
 
 _ALLOWED_BINOPS = (ast.Add, ast.Sub, ast.Mult, ast.Div)
 _ALLOWED_UNARYOPS = (ast.UAdd, ast.USub)
+MAX_AST_NODES = 64
 
 
 class TransformEvaluationError(ValueError):
@@ -16,7 +17,7 @@ class TransformEvaluationError(ValueError):
 
 
 class SafeTransformEvaluator:
-    """Strict AST evaluator permitting only safe affine/rational expressions over variable `x`."""
+    """Strict AST evaluator permitting only safe bounded arithmetic over variable `x`."""
 
     def validate(self, expr: str, value_type: ValueType = ValueType.NUMERIC) -> None:
         if not isinstance(expr, str) or not expr.strip():
@@ -31,7 +32,22 @@ class SafeTransformEvaluator:
             return
 
         tree = self._parse(stripped)
+        node_count = sum(1 for _ in ast.walk(tree))
+        if node_count > MAX_AST_NODES:
+            raise TransformEvaluationError(
+                f"Transform expression exceeds maximum AST size ({node_count} > {MAX_AST_NODES})."
+            )
         self._validate_node(tree)
+
+    def is_affine(self, expr: str) -> bool:
+        """Verify that a numeric transform expression is strictly affine (degree <= 1 in x, constant divisors)."""
+        try:
+            self.validate(expr, value_type=ValueType.NUMERIC)
+            tree = self._parse(expr.strip())
+            degree = self._symbolic_degree(tree.body)
+            return degree <= 1
+        except TransformEvaluationError:
+            return False
 
     def evaluate(
         self,
@@ -81,7 +97,11 @@ class SafeTransformEvaluator:
                 raise TransformEvaluationError(
                     f"Only int/float constants are allowed, got {node.value!r}."
                 )
-            if not math.isfinite(float(node.value)):
+            try:
+                fval = float(node.value)
+            except OverflowError as exc:
+                raise TransformEvaluationError(f"Numeric constant overflows float: {exc}") from exc
+            if not math.isfinite(fval):
                 raise TransformEvaluationError(f"Non-finite constant: {node.value!r}.")
             return
         if isinstance(node, ast.Name):
@@ -109,9 +129,32 @@ class SafeTransformEvaluator:
             f"Disallowed AST node in transform expression: {type(node).__name__}."
         )
 
+    def _symbolic_degree(self, node: ast.AST) -> int:
+        if isinstance(node, ast.Constant):
+            return 0
+        if isinstance(node, ast.Name):
+            return 1
+        if isinstance(node, ast.UnaryOp):
+            return self._symbolic_degree(node.operand)
+        if isinstance(node, ast.BinOp):
+            d_left = self._symbolic_degree(node.left)
+            d_right = self._symbolic_degree(node.right)
+            if isinstance(node.op, (ast.Add, ast.Sub)):
+                return max(d_left, d_right)
+            if isinstance(node.op, ast.Mult):
+                return d_left + d_right
+            if isinstance(node.op, ast.Div):
+                if d_right > 0:
+                    raise TransformEvaluationError("Variable-dependent divisors are not affine.")
+                return d_left
+        raise TransformEvaluationError(f"Unsupported node in degree check: {type(node).__name__}.")
+
     def _eval_node(self, node: ast.AST, x_val: float) -> float:
         if isinstance(node, ast.Constant):
-            return float(node.value)  # type: ignore[arg-type]
+            try:
+                return float(node.value)  # type: ignore[arg-type]
+            except OverflowError as exc:
+                raise TransformEvaluationError(f"Numeric constant overflows float: {exc}") from exc
         if isinstance(node, ast.Name):
             return x_val
         if isinstance(node, ast.UnaryOp):

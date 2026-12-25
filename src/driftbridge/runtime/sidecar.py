@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from typing import Any
 
+import httpx
 from pydantic import BaseModel
 
 from driftbridge.adapters.rl_protection import MappingHealthChannel
@@ -18,10 +19,14 @@ from driftbridge.core.models import (
 )
 from driftbridge.core.provenance import ProvenanceRecord
 from driftbridge.core.sentinel import UnknownSemanticValue
-from driftbridge.core.transforms import SafeTransformEvaluator
+from driftbridge.core.transforms import SafeTransformEvaluator, TransformEvaluationError
 from driftbridge.detection.discriminator import CrossSignalDriftDetector, DetectionResult
 from driftbridge.negotiation.a2a_protocol import A2ASemanticNegotiator
-from driftbridge.negotiation.privacy_budget import PrivacyBudgetTracker
+from driftbridge.negotiation.privacy_budget import (
+    PrivacyBudgetExceededError,
+    PrivacyBudgetTracker,
+    ScopeViolationError,
+)
 from driftbridge.registry.oxigraph_store import OxigraphMappingRegistry
 from driftbridge.repair.acceptance_gate import AcceptanceGate, GateVerdict, RepairDecision
 from driftbridge.repair.proposer import NeuroSymbolicRepairProposer, RepairProposer
@@ -147,39 +152,50 @@ class DriftBridgeSidecar:
             DriftClassification.HEALTHY,
             DriftClassification.PHYSICAL_DISRUPTION,
         ):
-            translated = self._evaluator.evaluate(
-                latest.transform_expr,
-                obs.raw_value,
-                value_type=latest.value_type,
-            )
-            self.health_channel.update_status(obs.mapping_id, MappingStatus.ACTIVE)
-            action = (
-                "PHYSICAL_DISRUPTION_OBSERVED"
-                if detection.classification == DriftClassification.PHYSICAL_DISRUPTION
-                else "TRANSLATE_SIGNAL"
-            )
-            prov = self.registry.provenance.record_event(
-                entity_iri=latest.resource_iri,
-                agent_iri="driftbridge-sidecar",
-                action=action,
-                details={
-                    "mapping_id": obs.mapping_id,
-                    "version": latest.version,
-                    "classification": detection.classification.value,
-                },
-            )
-            return TranslationResponse(
-                mapping_id=obs.mapping_id,
-                mapping_version=latest.version,
-                status=MappingStatus.ACTIVE,
-                value=translated,
-                quarantined=False,
-                sentinel_json_ld=None,
-                detection=detection,
-                repair_decision=None,
-                disclosure_units_used=0,
-                provenance_envelope=self.registry.provenance.to_envelope(prov),
-            )
+            try:
+                translated = self._evaluator.evaluate(
+                    latest.transform_expr,
+                    obs.raw_value,
+                    value_type=latest.value_type,
+                )
+            except TransformEvaluationError as exc:
+                # Fail closed to ⊥ even if transform execution fails unexpectedly (Critical #3)
+                detection = DetectionResult(
+                    classification=DriftClassification.DRIFT_CONFIRMED,
+                    mapping_id=obs.mapping_id,
+                    reasons=[f"Transform execution failed: {exc}"],
+                    deterministic_trigger=True,
+                    recommended_scopes=["unit", "model_version"],
+                )
+            else:
+                self.health_channel.update_status(obs.mapping_id, MappingStatus.ACTIVE)
+                action = (
+                    "PHYSICAL_DISRUPTION_OBSERVED"
+                    if detection.classification == DriftClassification.PHYSICAL_DISRUPTION
+                    else "TRANSLATE_SIGNAL"
+                )
+                prov = self.registry.provenance.record_event(
+                    entity_iri=latest.resource_iri,
+                    agent_iri="driftbridge-sidecar",
+                    action=action,
+                    details={
+                        "mapping_id": obs.mapping_id,
+                        "version": latest.version,
+                        "classification": detection.classification.value,
+                    },
+                )
+                return TranslationResponse(
+                    mapping_id=obs.mapping_id,
+                    mapping_version=latest.version,
+                    status=MappingStatus.ACTIVE,
+                    value=translated,
+                    quarantined=False,
+                    sentinel_json_ld=None,
+                    detection=detection,
+                    repair_decision=None,
+                    disclosure_units_used=0,
+                    provenance_envelope=self.registry.provenance.to_envelope(prov),
+                )
 
         # DRIFT_CONFIRMED or SUSPECT -> Quarantine immediately & emit ⊥ for this step!
         reason = "; ".join(detection.reasons) or "Semantic drift detected."
@@ -204,10 +220,33 @@ class DriftBridgeSidecar:
 
         decision: RepairDecision | None = None
         disclosure_used = 0
+        repair_error: str | None = None
         if auto_repair and self.negotiator is not None:
             tracker = budget or PrivacyBudgetTracker(max_budget=self._max_privacy_budget)
             spent_before = tracker.spent
-            decision = self.request_repair(obs.mapping_id, budget=tracker)
+            try:
+                # Defer health_channel recovery until t_drift + 1 so RL sees QUARANTINED on t_drift (Important #6)
+                decision = self.request_repair(
+                    obs.mapping_id,
+                    budget=tracker,
+                    _defer_health_recovery=True,
+                )
+            except (
+                KeyError,
+                RuntimeError,
+                ValueError,
+                httpx.HTTPError,
+                PrivacyBudgetExceededError,
+                ScopeViolationError,
+            ) as exc:
+                # Fail closed to ⊥ on partner/network/budget failures (Critical #4)
+                repair_error = str(exc)
+                self.registry.provenance.record_event(
+                    entity_iri=quarantined_rec.resource_iri,
+                    agent_iri="driftbridge-sidecar",
+                    action="REPAIR_ATTEMPT_FAILED",
+                    details={"mapping_id": obs.mapping_id, "error": repair_error},
+                )
             disclosure_used = tracker.spent - spent_before
 
         prov = self.registry.provenance.record_event(
@@ -220,6 +259,7 @@ class DriftBridgeSidecar:
                 "classification": detection.classification.value,
                 "disclosure_units_used": disclosure_used,
                 "repair_verdict": decision.verdict.value if decision else None,
+                "repair_error": repair_error,
             },
         )
         # Always fail-closed (⊥) on the drift-detection step itself; promoted v2 serves t+1!
@@ -240,6 +280,8 @@ class DriftBridgeSidecar:
         self,
         mapping_id: str,
         budget: PrivacyBudgetTracker | None = None,
+        *,
+        _defer_health_recovery: bool = False,
     ) -> RepairDecision:
         if self.negotiator is None:
             raise RuntimeError("No A2ASemanticNegotiator configured on DriftBridgeSidecar.")
@@ -262,7 +304,7 @@ class DriftBridgeSidecar:
             latest,
             initial_scopes=raw_scopes,
             budget=tracker,
-            session_id=f"repair-{mapping_id}",
+            session_id=tracker.session_id,
         )
         recent_obs = list(self._recent_post_drift.get(mapping_id, ()))
         baseline = self.detector.get_baseline_snapshot(mapping_id)
@@ -273,6 +315,7 @@ class DriftBridgeSidecar:
             recent_obs,
             partner_secret=self._partner_secret,
             baseline=baseline,
+            current=latest,
         )
 
         if decision.verdict == GateVerdict.PROMOTE and decision.prospective_record is not None:
@@ -283,7 +326,8 @@ class DriftBridgeSidecar:
                 reason="; ".join(decision.reasons),
             )
             self.detector.rebaseline(mapping_id, preserve_mapped_baseline=True)
-            self.health_channel.update_status(mapping_id, promoted.status)
+            if not _defer_health_recovery:
+                self.health_channel.update_status(mapping_id, promoted.status)
             self._pending_decisions.pop(mapping_id, None)
         elif decision.verdict == GateVerdict.ESCALATE_HUMAN and decision.prospective_record is not None:
             self.registry.transition_status(

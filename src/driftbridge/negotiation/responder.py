@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections import OrderedDict
 from typing import Any
 
 from fastapi import APIRouter
@@ -41,6 +42,7 @@ class PartnerSemanticResponder:
         endpoint_url: str = "http://localhost:8001/a2a",
         key_id: str = "partner-key-v1",
         max_session_budget: int = 6,
+        max_sessions: int = 256,
     ) -> None:
         self.agent_id = agent_id
         self.name = name
@@ -48,8 +50,9 @@ class PartnerSemanticResponder:
         self.endpoint_url = endpoint_url
         self.key_id = key_id
         self._max_session_budget = max_session_budget
+        self._max_sessions = max_sessions
         self._semantics: dict[str, tuple[str, dict[str, str]]] = {}
-        self._session_budgets: dict[str, PrivacyBudgetTracker] = {}
+        self._session_budgets: OrderedDict[str, PrivacyBudgetTracker] = OrderedDict()
         self._session_disclosed: dict[tuple[str, str], dict[str, str]] = {}
 
     def register_field_semantics(
@@ -86,10 +89,20 @@ class PartnerSemanticResponder:
         if iri not in self._semantics:
             raise KeyError(f"Unknown partner semantic IRI: {iri!r}")
 
-        tracker = self._session_budgets.setdefault(
-            session_id,
-            PrivacyBudgetTracker(max_budget=self._max_session_budget),
-        )
+        if session_id in self._session_budgets:
+            tracker = self._session_budgets[session_id]
+            self._session_budgets.move_to_end(session_id)
+        else:
+            while len(self._session_budgets) >= self._max_sessions:
+                evicted_sess, _ = self._session_budgets.popitem(last=False)
+                for key in [k for k in self._session_disclosed if k[0] == evicted_sess]:
+                    del self._session_disclosed[key]
+            tracker = PrivacyBudgetTracker(
+                max_budget=self._max_session_budget,
+                session_id=session_id,
+            )
+            self._session_budgets[session_id] = tracker
+
         cost = tracker.consume(valid_scopes, iri=iri)
 
         model_version, full_allowed = self._semantics[iri]

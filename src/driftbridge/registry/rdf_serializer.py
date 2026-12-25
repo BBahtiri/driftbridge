@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from driftbridge.core.models import MappingRecord
+from driftbridge.core.models import MappingRecord, validate_iri
 
 DB_NS = "https://w3id.org/driftbridge/vocab#"
 SSSOM_NS = "https://w3id.org/sssom/"
@@ -22,6 +22,10 @@ def ttl_escape(value: str) -> str:
     )
 
 
+def _iri_ref(iri: str) -> str:
+    return f"<{validate_iri(iri)}>"
+
+
 def mapping_record_to_rdf11_turtle(record: MappingRecord) -> str:
     """Serialize a MappingRecord to canonical RDF 1.1 Turtle compatible with rdflib/pyshacl."""
     lines = [
@@ -31,12 +35,12 @@ def mapping_record_to_rdf11_turtle(record: MappingRecord) -> str:
         f"@prefix skos: <{SKOS_NS}> .",
         f"@prefix xsd: <{XSD_NS}> .",
         "",
-        f"<{record.resource_iri}> a db:SemanticMapping, prov:Entity ;",
+        f"{_iri_ref(record.resource_iri)} a db:SemanticMapping, prov:Entity ;",
         f'    db:mappingId "{ttl_escape(record.mapping_id)}" ;',
         f'    db:version "{record.version}"^^xsd:integer ;',
-        f"    sssom:subject_id <{record.source_iri}> ;",
-        f"    sssom:object_id <{record.target_iri}> ;",
-        f"    sssom:predicate_id <{record.predicate_iri}> ;",
+        f"    sssom:subject_id {_iri_ref(record.source_iri)} ;",
+        f"    sssom:object_id {_iri_ref(record.target_iri)} ;",
+        f"    sssom:predicate_id {_iri_ref(record.predicate_iri)} ;",
         f'    sssom:mapping_justification "{ttl_escape(record.justification)}" ;',
         f'    sssom:confidence "{record.confidence}"^^xsd:double ;',
         f'    db:sourceModelVersion "{ttl_escape(record.source_model_version)}" ;',
@@ -56,7 +60,7 @@ def mapping_record_to_rdf11_turtle(record: MappingRecord) -> str:
     ]
     if record.expected_context_iri is not None:
         lines[-1] += " ;"
-        lines.append(f"    db:expectedContextIri <{record.expected_context_iri}>")
+        lines.append(f"    db:expectedContextIri {_iri_ref(record.expected_context_iri)}")
     if record.evidence_score is not None:
         lines[-1] += " ;"
         lines.append(f'    db:evidenceScore "{record.evidence_score}"^^xsd:double')
@@ -65,6 +69,6 @@ def mapping_record_to_rdf11_turtle(record: MappingRecord) -> str:
         lines.append(f'    db:attestationId "{ttl_escape(record.attestation_id)}"')
     if record.previous_version_iri is not None:
         lines[-1] += " ;"
-        lines.append(f"    prov:wasRevisionOf <{record.previous_version_iri}>")
+        lines.append(f"    prov:wasRevisionOf {_iri_ref(record.previous_version_iri)}")
     lines[-1] += " ."
     return "\n".join(lines) + "\n"

@@ -159,39 +159,50 @@ class A2ASemanticNegotiator:
         nonce = uuid.uuid4().hex[:16]
 
         if self._responder is not None:
-            return self._responder.handle_query(
+            att = self._responder.handle_query(
                 iri=iri,
                 scopes=valid_scopes,
                 session_id=sess,
                 nonce=nonce,
             )
-
-        assert self._endpoint_url is not None
-        rpc_body = {
-            "jsonrpc": "2.0",
-            "id": nonce,
-            "method": "driftbridge/semantic.query",
-            "params": {
-                "iri": iri,
-                "scopes": valid_scopes,
-                "session_id": sess,
-                "nonce": nonce,
-            },
-        }
-        if self._http_client is not None:
-            resp = self._http_client.post(self._endpoint_url, json=rpc_body)
-            resp.raise_for_status()
-            data = resp.json()
         else:
-            with httpx.Client(timeout=10.0) as client:
-                resp = client.post(self._endpoint_url, json=rpc_body)
+            assert self._endpoint_url is not None
+            rpc_body = {
+                "jsonrpc": "2.0",
+                "id": nonce,
+                "method": "driftbridge/semantic.query",
+                "params": {
+                    "iri": iri,
+                    "scopes": valid_scopes,
+                    "session_id": sess,
+                    "nonce": nonce,
+                },
+            }
+            if self._http_client is not None:
+                resp = self._http_client.post(self._endpoint_url, json=rpc_body)
                 resp.raise_for_status()
                 data = resp.json()
+            else:
+                with httpx.Client(timeout=10.0) as client:
+                    resp = client.post(self._endpoint_url, json=rpc_body)
+                    resp.raise_for_status()
+                    data = resp.json()
 
-        if "error" in data and data["error"] is not None:
-            err = data["error"]
-            raise RuntimeError(f"A2A JSON-RPC error {err.get('code')}: {err.get('message')}")
-        return SignedSemanticAttestation.model_validate(data["result"])
+            if "error" in data and data["error"] is not None:
+                err = data["error"]
+                raise RuntimeError(f"A2A JSON-RPC error {err.get('code')}: {err.get('message')}")
+            att = SignedSemanticAttestation.model_validate(data["result"])
+
+        # Replay & IRI-substitution protection (Important #7)
+        if att.nonce != nonce:
+            raise ValueError(
+                f"Attestation nonce mismatch (possible replay): expected {nonce!r}, got {att.nonce!r}."
+            )
+        if att.iri != iri:
+            raise ValueError(
+                f"Attestation IRI mismatch: expected {iri!r}, got {att.iri!r}."
+            )
+        return att
 
     def negotiate_staged(
         self,
@@ -202,7 +213,7 @@ class A2ASemanticNegotiator:
         session_id: str | None = None,
     ) -> SignedSemanticAttestation:
         """Minimal-disclosure staged querying: ask cheap core scopes first, escalate only if unchanged."""
-        sess = session_id or f"sess-{uuid.uuid4().hex[:10]}"
+        sess = session_id or budget.session_id
         stage1_scopes = validate_scopes(initial_scopes or ["unit", "time_base"])
         att = self.query_semantics(
             iri=current.source_iri,
@@ -237,7 +248,7 @@ class A2ASemanticNegotiator:
         if explained:
             return att
 
-        # Stage 2: Check conceptual boundary definition if budget allows
+        # Stage 2: Check conceptual boundary definition if budget allows (only stop if key present & changed)
         if "boundary_definition" not in disclosed and budget.remaining >= 2:
             att = self.query_semantics(
                 iri=current.source_iri,
@@ -245,10 +256,13 @@ class A2ASemanticNegotiator:
                 budget=budget,
                 session_id=sess,
             )
-            if att.disclosed_fields.get("boundary_definition") != current.boundary_definition:
+            if (
+                "boundary_definition" in att.disclosed_fields
+                and att.disclosed_fields["boundary_definition"] != current.boundary_definition
+            ):
                 return att
 
-        # Stage 3: Check aggregation window if budget allows
+        # Stage 3: Check aggregation window if budget allows (only stop if key present & changed)
         if "aggregation_window" not in att.disclosed_fields and budget.remaining >= 1:
             att = self.query_semantics(
                 iri=current.source_iri,
@@ -256,7 +270,10 @@ class A2ASemanticNegotiator:
                 budget=budget,
                 session_id=sess,
             )
-            if att.disclosed_fields.get("aggregation_window") != current.aggregation_window:
+            if (
+                "aggregation_window" in att.disclosed_fields
+                and att.disclosed_fields["aggregation_window"] != current.aggregation_window
+            ):
                 return att
 
         # Stage 4: Fallback sign_convention check if not yet queried

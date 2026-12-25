@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections import deque
 from dataclasses import dataclass, field
 
@@ -22,6 +23,8 @@ class MappingStreamBuffer:
     frozen_snapshot: BaselineSnapshot | None = None
 
     def append(self, raw_val: float, mapped_val: float, refs: dict[str, float]) -> None:
+        if not math.isfinite(raw_val) or not math.isfinite(mapped_val):
+            return
         self.raw_values.append(raw_val)
         if len(self.raw_values) > self.window_size:
             self.raw_values.popleft()
@@ -31,7 +34,7 @@ class MappingStreamBuffer:
             self.mapped_values.popleft()
 
         for ref_name, ref_val in refs.items():
-            if abs(ref_val) < 1e-6:
+            if not math.isfinite(ref_val) or abs(ref_val) < 1e-6:
                 continue
             buf = self.ref_ratios.setdefault(ref_name, deque())
             buf.append(mapped_val / ref_val)

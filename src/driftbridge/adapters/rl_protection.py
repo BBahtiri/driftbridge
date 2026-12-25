@@ -120,12 +120,13 @@ class DriftProtectedEnvWrapper:
     def reset(self, *args: Any, **kwargs: Any) -> tuple[np.ndarray, dict[str, Any]]:
         raw_obs, info = self._env.reset(*args, **kwargs)
         obs_seq = list(raw_obs) if isinstance(raw_obs, (list, tuple, np.ndarray)) else [raw_obs]
-        masked_obs = self._mask_observation(obs_seq)
+        eff_mask, eff_quarantined = self._effective_mask_and_quarantined(obs_seq)
+        masked_obs = self._mask_observation(obs_seq, eff_mask)
         enriched = dict(info)
         enriched["mapping_health"] = self.health_channel.snapshot(self.mapping_ids)
-        enriched["feature_mask"] = self.health_channel.feature_mask(self.mapping_ids)
-        enriched["quarantined_features"] = self.health_channel.quarantined_features(self.mapping_ids)
-        enriched["update_allowed"] = self.health_channel.is_update_allowed(self.mapping_ids) and not any(
+        enriched["feature_mask"] = eff_mask
+        enriched["quarantined_features"] = eff_quarantined
+        enriched["update_allowed"] = len(eff_quarantined) == 0 and not any(
             is_unknown(v) for v in obs_seq
         )
         return masked_obs, enriched
@@ -144,20 +145,34 @@ class DriftProtectedEnvWrapper:
             self.mapping_ids,
             obs_seq,
         )
-        masked_obs = self._mask_observation(obs_seq)
+        eff_mask, eff_quarantined = self._effective_mask_and_quarantined(obs_seq)
+        masked_obs = self._mask_observation(obs_seq, eff_mask)
 
         enriched = dict(info)
         enriched["mapping_health"] = self.health_channel.snapshot(self.mapping_ids)
-        enriched["feature_mask"] = self.health_channel.feature_mask(self.mapping_ids)
-        enriched["quarantined_features"] = self.health_channel.quarantined_features(self.mapping_ids)
+        enriched["feature_mask"] = eff_mask
+        enriched["quarantined_features"] = eff_quarantined
         enriched["update_allowed"] = update_allowed
         return masked_obs, float(reward), bool(terminated), bool(truncated), enriched
 
-    def _mask_observation(self, obs_seq: Sequence[Any]) -> np.ndarray:
-        mask = self.health_channel.feature_mask(self.mapping_ids)
+    def _effective_mask_and_quarantined(
+        self,
+        obs_seq: Sequence[Any],
+    ) -> tuple[np.ndarray, list[str]]:
+        base_mask = self.health_channel.feature_mask(self.mapping_ids)
+        eff_mask = base_mask.copy()
+        quarantined: list[str] = []
+        for idx, mid in enumerate(self.mapping_ids):
+            val_unknown = idx < len(obs_seq) and is_unknown(obs_seq[idx])
+            if val_unknown or float(base_mask[idx]) == 0.0:
+                eff_mask[idx] = 0.0
+                quarantined.append(mid)
+        return eff_mask, quarantined
+
+    def _mask_observation(self, obs_seq: Sequence[Any], eff_mask: np.ndarray) -> np.ndarray:
         out: list[float] = []
         for idx, val in enumerate(obs_seq):
-            m = float(mask[idx]) if idx < len(mask) else 1.0
+            m = float(eff_mask[idx]) if idx < len(eff_mask) else 1.0
             if is_unknown(val) or m == 0.0:
                 out.append(0.0)
             else:

@@ -137,7 +137,15 @@ class NeuroSymbolicRepairProposer:
 
         # Case 4: Attested conceptual boundary or aggregation window shift (S05, S11)
         if new_boundary != current.boundary_definition or new_agg != current.aggregation_window:
-            expr = self._fit_empirical_correction(recent_observations, baseline)
+            prefer_mult = (
+                new_agg != current.aggregation_window
+                and new_boundary == current.boundary_definition
+            )
+            expr = self._fit_empirical_correction(
+                recent_observations,
+                baseline,
+                prefer_multiplicative=prefer_mult,
+            )
             proposed = current.model_copy(
                 update={
                     "version": next_version,
@@ -184,6 +192,8 @@ class NeuroSymbolicRepairProposer:
         self,
         recent_observations: list[SignalObservation],
         baseline: BaselineSnapshot | None,
+        *,
+        prefer_multiplicative: bool = False,
     ) -> str:
         """Fit a clean additive or multiplicative correction against BaselineSnapshot."""
         raws: list[float] = []
@@ -216,7 +226,7 @@ class NeuroSymbolicRepairProposer:
             scale = 1.0
             mul_err = float("inf")
 
-        if mul_err < add_err - 1e-6:
+        if mul_err < add_err - 1e-6 or (prefer_multiplicative and abs(mul_err - add_err) <= 1e-6 and mul_err < float("inf")):
             return f"x * {scale:.6f}"
         if delta >= 0:
             return f"x + {delta:.6f}"

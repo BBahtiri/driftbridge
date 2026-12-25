@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections import deque
 
 from pydantic import BaseModel, Field
@@ -87,8 +88,35 @@ class CrossSignalDriftDetector:
                 recommended_scopes=det_scopes,
             )
 
-        # Categorical signals bypass numeric statistics cleanly
-        if mapping.value_type == ValueType.CATEGORICAL or isinstance(obs.raw_value, str):
+        # Explicit value-type compatibility check (Critical #3: fail closed on type mismatch)
+        is_str_val = isinstance(obs.raw_value, str)
+        if mapping.value_type == ValueType.NUMERIC and is_str_val:
+            if buf.frozen_snapshot is None:
+                buf.frozen_snapshot = buf.build_snapshot()
+            return DetectionResult(
+                classification=DriftClassification.DRIFT_CONFIRMED,
+                mapping_id=mapping.mapping_id,
+                reasons=[
+                    f"Value type mismatch: NUMERIC mapping received str value {obs.raw_value!r}."
+                ],
+                deterministic_trigger=True,
+                recommended_scopes=["unit", "model_version"],
+            )
+        if mapping.value_type == ValueType.CATEGORICAL and not is_str_val:
+            if buf.frozen_snapshot is None:
+                buf.frozen_snapshot = buf.build_snapshot()
+            return DetectionResult(
+                classification=DriftClassification.DRIFT_CONFIRMED,
+                mapping_id=mapping.mapping_id,
+                reasons=[
+                    f"Value type mismatch: CATEGORICAL mapping received non-str value {obs.raw_value!r}."
+                ],
+                deterministic_trigger=True,
+                recommended_scopes=["iri_canonical", "model_version"],
+            )
+
+        # Categorical signals bypass numeric statistics cleanly once type is confirmed
+        if mapping.value_type == ValueType.CATEGORICAL:
             return DetectionResult(
                 classification=DriftClassification.HEALTHY,
                 mapping_id=mapping.mapping_id,
@@ -137,26 +165,26 @@ class CrossSignalDriftDetector:
             )
         )
 
-        # Check cross-signal physical consistency across all shared reference signals
+        # Check cross-signal physical consistency across all finite shared reference signals
         divergences: list[float] = []
         ref_sign_flipped = False
         for ref_name, ref_val in obs.reference_signals.items():
-            if abs(ref_val) < 1e-6 or ref_name not in snap.ref_ratios:
+            if not math.isfinite(ref_val) or abs(ref_val) < 1e-6 or ref_name not in snap.ref_ratios:
                 continue
             r_base = snap.ref_ratios[ref_name]
-            if abs(r_base) < 1e-6:
+            if not math.isfinite(r_base) or abs(r_base) < 1e-6:
                 continue
             r_now = mapped_val / ref_val
             div = abs(r_now - r_base) / max(abs(r_base), 1e-6)
             divergences.append(div)
-            # Detect if mapped sign flipped while reference did not flip (ratio sign flipped)
+            # Detect if mapped sign flipped relative to reference signal (works even if baseline_sign is None!)
             if (r_base > 0 and r_now < 0) or (r_base < 0 and r_now > 0):
                 ref_sign_flipped = True
 
         max_div = max(divergences) if divergences else None
 
-        # Explicit sign-convention flip check (S09)
-        if sign_flipped and (not divergences or ref_sign_flipped):
+        # Explicit sign-convention flip check (S09 & bidirectional zero-crossing streams)
+        if (sign_flipped and (not divergences or ref_sign_flipped)) or ref_sign_flipped:
             if buf.frozen_snapshot is None:
                 buf.frozen_snapshot = snap
             return DetectionResult(

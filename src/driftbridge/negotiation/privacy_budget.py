@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Sequence
 
 ALLOWED_SCOPES: frozenset[str] = frozenset(
@@ -52,10 +53,11 @@ def validate_scopes(scopes: Sequence[str]) -> list[str]:
 class PrivacyBudgetTracker:
     """Tracks cumulative disclosure units spent across a negotiation incident/session."""
 
-    def __init__(self, max_budget: int = 6) -> None:
+    def __init__(self, max_budget: int = 6, session_id: str | None = None) -> None:
         if max_budget < 1:
             raise ValueError("max_budget must be >= 1.")
         self.max_budget = max_budget
+        self.session_id = session_id or f"inc-{uuid.uuid4().hex[:12]}"
         self._spent = 0
         self._disclosed_per_iri: dict[str, set[str]] = {}
 

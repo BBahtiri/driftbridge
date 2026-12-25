@@ -7,9 +7,14 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
-from driftbridge.core.models import EcosystemEnvelope, compute_evidence_hash, utc_now
+from driftbridge.core.models import (
+    EcosystemEnvelope,
+    compute_evidence_hash,
+    utc_now,
+    validate_iri,
+)
 
 PROV_NS = "http://www.w3.org/ns/prov#"
 DB_NS = "https://w3id.org/driftbridge/vocab#"
@@ -17,7 +22,12 @@ XSD_NS = "http://www.w3.org/2001/XMLSchema#"
 
 
 def _ttl_escape(value: str) -> str:
-    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+    return (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+    )
 
 
 class ProvenanceRecord(BaseModel):
@@ -33,6 +43,16 @@ class ProvenanceRecord(BaseModel):
     evidence_hash: str
     timestamp: datetime = Field(default_factory=utc_now)
     details: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("activity_iri", "entity_iri")
+    @classmethod
+    def _validate_iris(cls, v: str) -> str:
+        return validate_iri(v)
+
+    @field_validator("was_derived_from")
+    @classmethod
+    def _validate_derived_iris(cls, values: list[str]) -> list[str]:
+        return [validate_iri(v) for v in values]
 
 
 class ProvenanceLogger:
@@ -82,25 +102,27 @@ class ProvenanceLogger:
         ]
 
     def to_rdf_turtle(self, record: ProvenanceRecord) -> str:
+        act_iri = validate_iri(record.activity_iri)
+        ent_iri = validate_iri(record.entity_iri)
         lines = [
             f"@prefix prov: <{PROV_NS}> .",
             f"@prefix db: <{DB_NS}> .",
             f"@prefix xsd: <{XSD_NS}> .",
             "",
-            f"<{record.activity_iri}> a prov:Activity ;",
+            f"<{act_iri}> a prov:Activity ;",
             f'    db:action "{_ttl_escape(record.action)}" ;',
             f'    prov:wasAssociatedWith "{_ttl_escape(record.agent_iri)}" ;',
             f'    prov:startedAtTime "{record.timestamp.isoformat()}"^^xsd:dateTime ;',
             f'    db:evidenceHash "{_ttl_escape(record.evidence_hash)}" ;',
             f'    db:detailsJson "{_ttl_escape(json.dumps(record.details, sort_keys=True, default=str))}" .',
             "",
-            f"<{record.entity_iri}> a prov:Entity ;",
-            f"    prov:wasGeneratedBy <{record.activity_iri}> ;",
+            f"<{ent_iri}> a prov:Entity ;",
+            f"    prov:wasGeneratedBy <{act_iri}> ;",
             f'    prov:wasAttributedTo "{_ttl_escape(record.agent_iri)}" ;',
             f'    prov:generatedAtTime "{record.timestamp.isoformat()}"^^xsd:dateTime .',
         ]
         for parent_iri in record.was_derived_from:
-            lines.append(f"<{record.entity_iri}> prov:wasDerivedFrom <{parent_iri}> .")
+            lines.append(f"<{ent_iri}> prov:wasDerivedFrom <{validate_iri(parent_iri)}> .")
         return "\n".join(lines) + "\n"
 
     def to_envelope(

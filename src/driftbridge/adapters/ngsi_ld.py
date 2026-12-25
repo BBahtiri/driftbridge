@@ -8,22 +8,29 @@ from typing import Any
 from driftbridge.core.models import SignalObservation, utc_now
 from driftbridge.core.sentinel import UnknownSemanticValue, is_unknown
 
+_ETSI_CORE_CONTEXT = "https://uri.etsi.org/ngsi-ld/v1/ngsi-ld-core-context.jsonld"
+
 
 class NgsiLdAdapter:
     """Expands NGSI-LD @context attribute IRIs to catch context collisions and emits typed ⊥."""
 
     def expand_attribute_iri(self, entity: dict[str, Any], attribute: str) -> str:
-        """Resolve an NGSI-LD attribute key against @context (dict or list of dicts/strings)."""
+        """Resolve an NGSI-LD attribute key against @context (dict, string URL, or list)."""
         if attribute.startswith(("http://", "https://", "urn:")):
             return attribute
 
         ctx = entity.get("@context")
         merged_map: dict[str, str] = {}
         base_vocab: str | None = None
+        external_contexts: list[str] = []
 
         ctx_items = ctx if isinstance(ctx, list) else ([ctx] if ctx is not None else [])
         for item in ctx_items:
-            if isinstance(item, dict):
+            if isinstance(item, str):
+                cleaned = item.strip()
+                if cleaned and cleaned != _ETSI_CORE_CONTEXT:
+                    external_contexts.append(cleaned)
+            elif isinstance(item, dict):
                 if "@vocab" in item and isinstance(item["@vocab"], str):
                     base_vocab = item["@vocab"]
                 for k, v in item.items():
@@ -49,6 +56,10 @@ class NgsiLdAdapter:
 
         if base_vocab is not None:
             return f"{base_vocab}{attribute}"
+
+        if external_contexts:
+            ext_base = external_contexts[-1].rstrip("#/")
+            return f"{ext_base}#{attribute}"
 
         return f"urn:ngsi-ld:attr:{attribute}"
 

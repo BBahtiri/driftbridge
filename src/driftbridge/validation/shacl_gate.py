@@ -36,7 +36,16 @@ class ShaclValidator:
 
     def validate_turtle(self, data_turtle: str) -> ShaclValidationResult:
         data_graph = rdflib.Graph()
-        data_graph.parse(data=data_turtle, format="turtle")
+        try:
+            data_graph.parse(data=data_turtle, format="turtle")
+        except Exception as exc:
+            msg = f"Invalid RDF/Turtle syntax rejected before SHACL validation: {exc}"
+            return ShaclValidationResult(
+                conforms=False,
+                violation_count=1,
+                violations=[msg],
+                report_text=msg,
+            )
 
         conforms, results_graph, results_text = pyshacl.validate(
             data_graph=data_graph,
