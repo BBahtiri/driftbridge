@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "feat/*"]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: pip install -e ".[dev]"
+      - name: Lint with ruff
+        run: ruff check src tests docker
+      - name: Run full test suite
+        run: pytest -v
+      - name: Run DriftBench-L5 benchmark
+        run: driftbridge bench run --json-out results/leaderboard.json --md-out results/leaderboard.md
