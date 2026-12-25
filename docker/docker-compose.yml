@@ -1,0 +1,64 @@
+services:
+  supplier-aas:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    command: ["uvicorn", "docker.supplier_app:app", "--host", "0.0.0.0", "--port", "8001"]
+    environment:
+      DRIFTBRIDGE_PARTNER_SECRET: "${DRIFTBRIDGE_PARTNER_SECRET:-driftbridge-shared-secret}"
+    ports:
+      - "8001:8001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  driftbridge-sidecar:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    command:
+      [
+        "driftbridge",
+        "sidecar",
+        "serve",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8000",
+        "--a2a-endpoint",
+        "http://supplier-aas:8001/a2a",
+      ]
+    environment:
+      DRIFTBRIDGE_A2A_ENDPOINT: "http://supplier-aas:8001/a2a"
+      DRIFTBRIDGE_PARTNER_SECRET: "${DRIFTBRIDGE_PARTNER_SECRET:-driftbridge-shared-secret}"
+    ports:
+      - "8000:8000"
+    depends_on:
+      supplier-aas:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  assembler-scheduler:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    command: ["uvicorn", "docker.assembler_app:app", "--host", "0.0.0.0", "--port", "8002"]
+    environment:
+      SUPPLIER_URL: "http://supplier-aas:8001"
+      SIDECAR_URL: "http://driftbridge-sidecar:8000"
+    ports:
+      - "8002:8002"
+    depends_on:
+      driftbridge-sidecar:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8002/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
