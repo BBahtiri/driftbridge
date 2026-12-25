@@ -7,14 +7,14 @@ from pathlib import Path
 from typer.testing import CliRunner
 
 from driftbridge.benchmark.runner import DriftBenchRunner
-from driftbridge.benchmark.scenarios import ALL_SCENARIOS
+from driftbridge.benchmark.scenarios import V01_SCENARIOS
 from driftbridge.cli import app as cli_app
 
 
-def test_driftbench_has_14_scenarios_including_2_negative_controls() -> None:
-    assert len(ALL_SCENARIOS) == 14
-    negatives = [s for s in ALL_SCENARIOS if s.is_negative_control]
-    positives = [s for s in ALL_SCENARIOS if not s.is_negative_control]
+def test_driftbench_has_14_v01_scenarios_including_2_negative_controls() -> None:
+    assert len(V01_SCENARIOS) == 14
+    negatives = [s for s in V01_SCENARIOS if s.is_negative_control]
+    positives = [s for s in V01_SCENARIOS if not s.is_negative_control]
     assert len(negatives) == 2
     assert len(positives) == 12
     assert {s.scenario_id for s in negatives} == {
@@ -24,7 +24,7 @@ def test_driftbench_has_14_scenarios_including_2_negative_controls() -> None:
 
 
 def test_driftbridge_beats_static_and_unconstrained_baselines() -> None:
-    runner = DriftBenchRunner()
+    runner = DriftBenchRunner(scenarios=V01_SCENARIOS)
     report = runner.run_all()
 
     summaries = {s.strategy: s for s in report.summaries}
@@ -42,7 +42,7 @@ def test_driftbridge_beats_static_and_unconstrained_baselines() -> None:
     assert db_s.total_corrupted_plans == 0
     assert static_s.total_corrupted_plans > 500
 
-    # DriftBridge detects and repairs ALL 12 positive drift scenarios
+    # DriftBridge detects and repairs ALL 12 positive v0.1 drift scenarios
     assert db_s.drift_scenarios_repaired == 12
     assert db_s.mean_ttd_steps is not None and db_s.mean_ttd_steps <= 1.0
     assert db_s.mean_ttr_steps is not None and db_s.mean_ttr_steps <= 5.0

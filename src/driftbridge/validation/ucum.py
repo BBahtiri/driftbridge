@@ -14,6 +14,7 @@ from driftbridge.core.transforms import SafeTransformEvaluator, TransformEvaluat
 # Canonical UCUM codes mapped to pint expressions in our industrial registry
 _UCUM_TO_PINT: dict[str, str] = {
     "{units}/(8.h)": "unit_item / shift8h",
+    "{units}/(4.h)": "unit_item / shift4h",
     "{units}/h": "unit_item / hour",
     "{units}/d": "unit_item / day",
     "{units}/min": "unit_item / minute",
@@ -80,6 +81,7 @@ class UcumValidator:
         self._ureg = pint.UnitRegistry()
         self._ureg.define("unit_item = [item_count]")
         self._ureg.define("shift8h = 8 * hour")
+        self._ureg.define("shift4h = 4 * hour")
         self._ureg.define("lot100 = 100 * unit_item")
         self._ureg.define("USD = [currency_usd]")
         self._ureg.define("EUR = [currency_eur]")
