@@ -47,6 +47,12 @@ def test_sparkplug_protobuf_roundtrip_doubles_aliases_and_properties() -> None:
                 "datatype": int(SparkplugDataType.STRING),
                 "value": "RUN",
             },
+            {
+                "name": "delta_count",
+                "alias": 4,
+                "datatype": int(SparkplugDataType.INT32),
+                "value": -42,
+            },
         ],
     }
 
@@ -58,15 +64,16 @@ def test_sparkplug_protobuf_roundtrip_doubles_aliases_and_properties() -> None:
     assert decoded["timestamp"] == 1766664000000
     assert decoded["seq"] == 42
     assert decoded["uuid"] == "00-11223344556677889900aabbccddeeff-1122334455667788-01"
-    assert len(decoded["metrics"]) == 3
+    assert len(decoded["metrics"]) == 4
 
-    m0, m1, m2 = decoded["metrics"]
+    m0, m1, m2, m3 = decoded["metrics"]
     assert m0["name"] == "capacity"
     assert m0["alias"] == 1
     assert m0["value"] == pytest.approx(800.25)
     assert m0["properties"]["unit"] == "{units}/(8.h)"
     assert m1["value"] == pytest.approx(-12.75)
     assert m2["value"] == "RUN"
+    assert m3["value"] == -42
 
 
 def test_sparkplug_protobuf_is_null_omits_numeric_zero_and_preserves_bottom_properties() -> None:

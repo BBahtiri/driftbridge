@@ -76,11 +76,11 @@ class KafkaStreamProcessor:
         auto_repair: bool = True,
     ) -> KafkaOutboundRecord:
         schema_id: int | None = None
-        if (
-            self.schema_registry is not None
-            and len(record.value) >= 5
-            and record.value[0] == CONFLUENT_MAGIC_BYTE
-        ):
+        if len(record.value) >= 5 and record.value[0] == CONFLUENT_MAGIC_BYTE:
+            if self.schema_registry is None:
+                raise ValueError(
+                    "Kafka record uses Confluent 5-byte wire framing (0x00) but no schema_registry is configured."
+                )
             schema_id, doc = decode_confluent_wire_frame(
                 record.value, registry=self.schema_registry
             )

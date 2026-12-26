@@ -21,8 +21,8 @@ jobs:
         run: pytest -v
       - name: Install optional industrial connectors extra
         run: pip install -e ".[connectors]"
-      - name: Run live embedded OPC UA integration tests
-        run: pytest tests/integration/test_opcua_connector.py -v
+      - name: Run optional connector integration tests (OPC UA + Kafka Avro)
+        run: pytest tests/integration/test_opcua_connector.py tests/integration/test_kafka_schema_registry.py -v
       - name: Run DriftBench-L5 & Brick historian benchmarks
         run: |
           driftbridge bench run --json-out results/leaderboard.json --md-out results/leaderboard.md

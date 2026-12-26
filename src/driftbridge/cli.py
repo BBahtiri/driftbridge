@@ -579,7 +579,16 @@ def connect_kafka(
     sr_url = schema_registry_url or os.environ.get("DRIFTBRIDGE_SCHEMA_REGISTRY_URL")
 
     async def _run() -> None:
-        sr_client = SchemaRegistryClient(sr_url) if sr_url else None
+        sr_client = (
+            SchemaRegistryClient(
+                sr_url,
+                username=os.environ.get("DRIFTBRIDGE_SCHEMA_REGISTRY_USER"),
+                password=os.environ.get("DRIFTBRIDGE_SCHEMA_REGISTRY_PASSWORD"),
+                bearer_token=os.environ.get("DRIFTBRIDGE_SCHEMA_REGISTRY_TOKEN"),
+            )
+            if sr_url
+            else None
+        )
         try:
             with HttpSidecarTarget(sidecar_url, api_token=resolved_key) as target:
                 processor = KafkaStreamProcessor(

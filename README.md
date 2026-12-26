@@ -104,7 +104,7 @@ driftbridge bench run --suite v02
 driftbridge bench run --live-anthropic --anthropic-model claude-haiku-5-5 \
   --json-out results/leaderboard_v02_anthropic.json --md-out results/leaderboard_v02_anthropic.md
 
-# Run the complete offline unit & integration test suite (112 tests, zero API keys required)
+# Run the complete offline unit & integration test suite (126 tests, zero API keys required)
 pytest -v
 ```
 
@@ -211,9 +211,9 @@ docker compose -f docker/docker-compose.yml down -v
 
 ---
 
-## Industrial OT/IT Connectors & Live Broker Pilot (`v0.4.0`)
+## Industrial OT/IT Connectors, MCP Agent Server & Kubernetes Helm Chart (`v0.4.0 – v0.5.0`)
 
-Install optional industrial transport SDKs (`asyncua`, `paho-mqtt`, `aiokafka`) while keeping base `driftbridge` lightweight:
+Install optional industrial transport SDKs (`asyncua`, `paho-mqtt`, `aiokafka`, `fastavro`) while keeping base `driftbridge` lightweight:
 
 ```bash
 pip install -e ".[connectors,dev]"
@@ -222,16 +222,38 @@ pip install -e ".[connectors,dev]"
 | Protocol / Dataspace | Module & CLI | Fail-Closed `⊥` Behavior |
 |---|---|---|
 | **OPC UA** (`asyncua`) | `driftbridge.connectors.OpcUaConnector` / `driftbridge connect opcua` | Writes explicit OPC UA `StatusCodes.BadDataUnavailable` + `NaN` (never coerces `⊥` to `0.0`) |
-| **MQTT / Sparkplug B** (`paho-mqtt`) | `driftbridge.connectors.MqttSparkplugConnector` / `driftbridge connect mqtt` | Caches `NBIRTH`/`DBIRTH` numeric metric aliases & units; emits `is_null: true`, `quality: "BAD_SEMANTIC_DRIFT"`, `symbol: "⊥"` |
-| **Apache Kafka / Redpanda** (`aiokafka`) | `driftbridge.connectors.AsyncKafkaDriftBridge` / `driftbridge connect kafka` | Strict **Quarantine Dead-Letter Topic isolation** (`output_topic` receives only `ACTIVE`; `quarantine_topic` receives `⊥` with `driftbridge-symbol: ⊥` and preserved `traceparent` headers) |
+| **MQTT / Sparkplug B** (`paho-mqtt`, JSON + **binary Protobuf**) | `driftbridge.connectors.MqttSparkplugConnector`, `sparkplug_proto` / `driftbridge connect mqtt` | Auto-detects JSON vs binary Eclipse Sparkplug B v1.0 Protobuf wire frames, caches `NBIRTH`/`DBIRTH` numeric aliases & units, emits `is_null: true`, `quality: "BAD_SEMANTIC_DRIFT"`, `symbol: "⊥"` (omitting numeric `0.0`) |
+| **Apache Kafka / Redpanda** (`aiokafka` + **Confluent Schema Registry**) | `driftbridge.connectors.AsyncKafkaDriftBridge`, `SchemaRegistryClient` / `driftbridge connect kafka --schema-registry-url ...` | Decodes 5-byte Confluent wire framing (`0x00 + schema_id`, JSON Schema & Avro) with strict **Quarantine Dead-Letter Topic isolation** (`output_topic` receives only `ACTIVE`; `quarantine_topic` receives `⊥` with `driftbridge-symbol: ⊥`, `driftbridge-schema-id`, and `traceparent` headers) |
 | **Catena-X EDC v3** (`httpx`) | `driftbridge.connectors.CatenaXEdcConnector` / `driftbridge connect edc` | Runs Catalog → Contract Negotiation → cached/auto-refreshed EDR DataAddress (secret-redacted) → SAMM 2.2.0 Aspect pull → `QUARANTINED_BOTTOM` (`⊥`) wrapping |
 
-Run the live broker verification against real **Eclipse Mosquitto** (`1883`), **Redpanda** Kafka (`19092`), and an embedded **OPC UA** server:
+Run the 5-check live broker verification against real **Eclipse Mosquitto** (`1883`, JSON + binary Sparkplug B Protobuf), **Redpanda** Kafka (`19092`) + native **Schema Registry** (`18081`, 5-byte Avro), and an embedded **OPC UA** server:
 
 ```bash
 docker compose -f docker/docker-compose.connectors.yml up -d --wait
 python docker/smoke_connectors.py
 docker compose -f docker/docker-compose.connectors.yml down -v
+```
+
+### Live MCP 2.x Agent Server & Safety Demo
+
+```bash
+# Run an interactive MCP 2.x client<->server AI agent safety demo (warm -> ⊥ halt -> request_repair -> v2 resume)
+driftbridge mcp demo
+
+# Serve all 7 DriftBridge MCP tools & PROV-O resources over stdio or stateless Streamable HTTP
+driftbridge mcp serve --transport stdio --data-dir ./sidecar_data
+driftbridge mcp serve --transport streamable-http --host 0.0.0.0 --port 8081 --data-dir ./sidecar_data
+```
+
+### Production Kubernetes Helm Chart (`deploy/helm/driftbridge/`)
+
+Deploy the persistent single-writer `StatefulSet` (Oxigraph RDF 1.2 + SQLite WAL PVC on `/data`, non-root `securityContext`, `/health` probes, RBAC Secret ref, and optional Prometheus `ServiceMonitor` on `/metrics`):
+
+```bash
+helm upgrade --install driftbridge deploy/helm/driftbridge \
+  --namespace driftbridge --create-namespace \
+  --set auth.existingSecret=driftbridge-rbac-secret \
+  --set metrics.serviceMonitor.enabled=true
 ```
 
 ---

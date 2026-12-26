@@ -254,8 +254,10 @@ def _decode_metric(buf: bytes) -> dict[str, Any]:
             metric["properties"] = _decode_property_set(raw)
         elif field_num == 10 and wire_type == 0:
             val = int(raw)
-            if metric.get("datatype") in (1, 2, 3) and val >= (1 << 31):
-                val -= 1 << 32
+            if metric.get("datatype") in (1, 2, 3):
+                val &= 0xFFFFFFFF
+                if val >= (1 << 31):
+                    val -= 1 << 32
             metric["value"] = val
         elif field_num == 11 and wire_type == 0:
             val = int(raw)
