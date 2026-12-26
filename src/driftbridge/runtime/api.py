@@ -152,12 +152,13 @@ def create_sidecar_app(
     @app.post("/repairs/{mapping_id:path}/approve")
     def approve_repair(
         mapping_id: str,
-        body: _ApprovalRequest,
         request: Request,
+        body: _ApprovalRequest | None = None,
     ) -> dict[str, Any]:
         principal = auth.enforce(request, AuthRole.STEWARD)
+        payload = body or _ApprovalRequest()
         # Strictly derive audited steward identity from verified token when auth is enabled!
-        steward_actor = principal.principal if principal is not None else body.steward
+        steward_actor = principal.principal if principal is not None else payload.steward
         try:
             promoted = sidecar.approve_repair(mapping_id, steward=steward_actor)
         except ValueError as exc:
@@ -167,13 +168,14 @@ def create_sidecar_app(
     @app.post("/repairs/{mapping_id:path}/reject")
     def reject_repair(
         mapping_id: str,
-        body: _RejectionRequest,
         request: Request,
+        body: _RejectionRequest | None = None,
     ) -> dict[str, Any]:
         principal = auth.enforce(request, AuthRole.STEWARD)
-        steward_actor = principal.principal if principal is not None else body.steward
+        payload = body or _RejectionRequest()
+        steward_actor = principal.principal if principal is not None else payload.steward
         try:
-            rec = sidecar.reject_repair(mapping_id, steward=steward_actor, reason=body.reason)
+            rec = sidecar.reject_repair(mapping_id, steward=steward_actor, reason=payload.reason)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return rec.model_dump(mode="json")

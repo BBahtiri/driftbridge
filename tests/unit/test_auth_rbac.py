@@ -174,3 +174,19 @@ def test_rbac_enforcement_anti_spoofing_and_signed_steward_receipt() -> None:
         steward="fake-boss",
         signing_secret="partner-hmac-secret",
     )
+
+
+def test_authenticated_steward_can_approve_with_empty_body() -> None:
+    sidecar = _build_sidecar_with_pending_approval(secret="empty-body-secret")
+    auth = AuthManager.from_env(
+        {
+            "DRIFTBRIDGE_AUTH_MODE": "required",
+            "DRIFTBRIDGE_API_TOKENS": "steward:alice-steward:tok-s",
+        }
+    )
+    client = TestClient(create_sidecar_app(sidecar, auth_manager=auth))
+    mid = "supplier:cost->assembler:hourly"
+
+    resp = client.post(f"/repairs/{mid}/approve", headers={"Authorization": "Bearer tok-s"})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["created_by"] == "alice-steward"

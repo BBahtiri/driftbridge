@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "driftbridge"
-version = "0.2.0"
+version = "0.3.0"
 description = "LCIM Level 5 runtime semantic-drift detection, quarantine (⊥), partial-disclosure A2A repair, RL protection, and DriftBench-L5 federated benchmark."
 readme = "README.md"
 license = { text = "Apache-2.0" }

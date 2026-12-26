@@ -457,6 +457,9 @@ class DriftBridgeSidecar:
                 actor="driftbridge-acceptance-gate",
             )
             self.health_channel.update_status(mapping_id, MappingStatus.QUARANTINED)
+            self._pending_decisions.pop(mapping_id, None)
+            if self._state_store is not None:
+                self._state_store.delete_pending_decision(mapping_id)
 
         self.metrics.record_repair(
             decision.verdict.value,
@@ -507,15 +510,15 @@ class DriftBridgeSidecar:
     def reject_repair(self, mapping_id: str, steward: str, reason: str) -> MappingRecord:
         from driftbridge.runtime.auth import sign_steward_receipt
 
-        self._pending_decisions.pop(mapping_id, None)
-        if self._state_store is not None:
-            self._state_store.delete_pending_decision(mapping_id)
         rec = self.registry.transition_status(
             mapping_id,
             MappingStatus.QUARANTINED,
             reason=f"Rejected by steward {steward!r}: {reason}",
             actor=steward,
         )
+        self._pending_decisions.pop(mapping_id, None)
+        if self._state_store is not None:
+            self._state_store.delete_pending_decision(mapping_id)
         receipt = sign_steward_receipt(
             mapping_id=mapping_id,
             version=rec.version,
