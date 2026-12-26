@@ -1,0 +1,11 @@
+DriftBridge LCIM-5 Sidecar has been deployed!
+
+1. Port-forward the sidecar locally to inspect health, Steward Governance Console, and Prometheus metrics:
+   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "driftbridge.fullname" . }} 8000:{{ .Values.service.port }}
+
+   - Health:     http://127.0.0.1:8000/health
+   - Steward UI: http://127.0.0.1:8000/ui
+   - Metrics:    http://127.0.0.1:8000/metrics
+
+2. Persistence:
+   Oxigraph RDF 1.2 store and SQLite WAL state are persisted under /data.

@@ -7,6 +7,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from driftbridge.connectors.base import OptionalDependencyError, SidecarTarget
+from driftbridge.connectors.schema_registry import (
+    CONFLUENT_MAGIC_BYTE,
+    SchemaRegistryClient,
+    decode_confluent_wire_frame,
+)
 from driftbridge.core.models import SignalObservation, utc_now
 
 
@@ -53,6 +58,7 @@ class KafkaStreamProcessor:
         quarantine_topic: str,
         default_mapping_id: str | None = None,
         default_source_iri: str | None = None,
+        schema_registry: SchemaRegistryClient | None = None,
     ) -> None:
         if output_topic == quarantine_topic:
             raise ValueError("output_topic and quarantine_topic must be distinct to enforce ⊥ isolation.")
@@ -61,6 +67,7 @@ class KafkaStreamProcessor:
         self.quarantine_topic = quarantine_topic
         self.default_mapping_id = default_mapping_id
         self.default_source_iri = default_source_iri
+        self.schema_registry = schema_registry
 
     def process_record(
         self,
@@ -68,7 +75,17 @@ class KafkaStreamProcessor:
         *,
         auto_repair: bool = True,
     ) -> KafkaOutboundRecord:
-        doc = json.loads(record.value.decode("utf-8"))
+        schema_id: int | None = None
+        if len(record.value) >= 5 and record.value[0] == CONFLUENT_MAGIC_BYTE:
+            if self.schema_registry is None:
+                raise ValueError(
+                    "Kafka record uses Confluent 5-byte wire framing (0x00) but no schema_registry is configured."
+                )
+            schema_id, doc = decode_confluent_wire_frame(
+                record.value, registry=self.schema_registry
+            )
+        else:
+            doc = json.loads(record.value.decode("utf-8"))
         if not isinstance(doc, dict):
             raise ValueError("Kafka record payload must be a JSON object.")
 
@@ -96,9 +113,14 @@ class KafkaStreamProcessor:
         )
         outcome = self.target.translate(obs, auto_repair=auto_repair, traceparent=incoming_tp)
         tp_bytes = (outcome.traceparent or "").encode("utf-8")
+        schema_hdr: list[tuple[str, bytes]] = (
+            [("driftbridge-schema-id", str(schema_id).encode("utf-8"))]
+            if schema_id is not None
+            else []
+        )
 
         if outcome.quarantined or outcome.value is None:
-            dlq_payload = {
+            dlq_payload: dict[str, Any] = {
                 "mapping_id": outcome.mapping_id,
                 "mapping_version": outcome.mapping_version,
                 "status": "QUARANTINED_BOTTOM",
@@ -109,6 +131,8 @@ class KafkaStreamProcessor:
                 "traceparent": outcome.traceparent,
                 "provenance_envelope": outcome.provenance_envelope,
             }
+            if schema_id is not None:
+                dlq_payload["schema_id"] = schema_id
             return KafkaOutboundRecord(
                 topic=self.quarantine_topic,
                 key=record.key,
@@ -119,11 +143,12 @@ class KafkaStreamProcessor:
                     ("driftbridge-mapping-id", outcome.mapping_id.encode("utf-8")),
                     ("driftbridge-version", str(outcome.mapping_version).encode("utf-8")),
                     ("traceparent", tp_bytes),
+                    *schema_hdr,
                 ],
                 quarantined=True,
             )
 
-        clean_payload = {
+        clean_payload: dict[str, Any] = {
             "mapping_id": outcome.mapping_id,
             "mapping_version": outcome.mapping_version,
             "status": outcome.status.value,
@@ -133,6 +158,8 @@ class KafkaStreamProcessor:
             "traceparent": outcome.traceparent,
             "provenance_envelope": outcome.provenance_envelope,
         }
+        if schema_id is not None:
+            clean_payload["schema_id"] = schema_id
         return KafkaOutboundRecord(
             topic=self.output_topic,
             key=record.key,
@@ -142,6 +169,7 @@ class KafkaStreamProcessor:
                 ("driftbridge-mapping-id", outcome.mapping_id.encode("utf-8")),
                 ("driftbridge-version", str(outcome.mapping_version).encode("utf-8")),
                 ("traceparent", tp_bytes),
+                *schema_hdr,
             ],
             quarantined=False,
         )

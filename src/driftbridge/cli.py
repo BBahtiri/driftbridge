@@ -29,9 +29,13 @@ sidecar_app = typer.Typer(help="Run the DriftBridge HTTP sidecar server.")
 connect_app = typer.Typer(
     help="Bridge industrial OT/IT protocols (OPC UA, MQTT/Sparkplug B, Kafka, Catena-X EDC) to a DriftBridge sidecar."
 )
+mcp_app = typer.Typer(
+    help="Run the DriftBridge MCP 2.x server or live AI agent safety demo."
+)
 app.add_typer(bench_app, name="bench")
 app.add_typer(sidecar_app, name="sidecar")
 app.add_typer(connect_app, name="connect")
+app.add_typer(mcp_app, name="mcp")
 
 console = Console()
 
@@ -547,6 +551,13 @@ def connect_kafka(
     api_key: Annotated[
         str | None, typer.Option("--api-key", help="Optional sidecar X-API-Key (or DRIFTBRIDGE_API_KEY)")
     ] = None,
+    schema_registry_url: Annotated[
+        str | None,
+        typer.Option(
+            "--schema-registry-url",
+            help="Optional Confluent Schema Registry v1 base URL for 5-byte JSON/Avro wire frames",
+        ),
+    ] = None,
     default_mapping_id: Annotated[
         str | None, typer.Option("--default-mapping-id", help="Fallback mapping ID if absent in payload")
     ] = None,
@@ -562,31 +573,48 @@ def connect_kafka(
 
     from driftbridge.connectors.base import HttpSidecarTarget, OptionalDependencyError
     from driftbridge.connectors.kafka import AsyncKafkaDriftBridge, KafkaStreamProcessor
+    from driftbridge.connectors.schema_registry import SchemaRegistryClient
 
     resolved_key = api_key or os.environ.get("DRIFTBRIDGE_API_KEY")
+    sr_url = schema_registry_url or os.environ.get("DRIFTBRIDGE_SCHEMA_REGISTRY_URL")
 
     async def _run() -> None:
-        with HttpSidecarTarget(sidecar_url, api_token=resolved_key) as target:
-            processor = KafkaStreamProcessor(
-                target=target,
-                output_topic=output_topic,
-                quarantine_topic=quarantine_topic,
-                default_mapping_id=default_mapping_id,
-                default_source_iri=default_source_iri,
+        sr_client = (
+            SchemaRegistryClient(
+                sr_url,
+                username=os.environ.get("DRIFTBRIDGE_SCHEMA_REGISTRY_USER"),
+                password=os.environ.get("DRIFTBRIDGE_SCHEMA_REGISTRY_PASSWORD"),
+                bearer_token=os.environ.get("DRIFTBRIDGE_SCHEMA_REGISTRY_TOKEN"),
             )
-            bridge = AsyncKafkaDriftBridge(
-                bootstrap_servers=bootstrap_servers,
-                input_topic=input_topic,
-                group_id=group_id,
-                processor=processor,
-            )
-            async with bridge:
-                routed = await bridge.run_batch(max_records=max_records)
-                console.print(
-                    f"[green]Routed {len(routed)} Kafka records[/green] "
-                    f"(clean={sum(not r.quarantined for r in routed)}, "
-                    f"dlq={sum(r.quarantined for r in routed)})"
+            if sr_url
+            else None
+        )
+        try:
+            with HttpSidecarTarget(sidecar_url, api_token=resolved_key) as target:
+                processor = KafkaStreamProcessor(
+                    target=target,
+                    output_topic=output_topic,
+                    quarantine_topic=quarantine_topic,
+                    default_mapping_id=default_mapping_id,
+                    default_source_iri=default_source_iri,
+                    schema_registry=sr_client,
                 )
+                bridge = AsyncKafkaDriftBridge(
+                    bootstrap_servers=bootstrap_servers,
+                    input_topic=input_topic,
+                    group_id=group_id,
+                    processor=processor,
+                )
+                async with bridge:
+                    routed = await bridge.run_batch(max_records=max_records)
+                    console.print(
+                        f"[green]Routed {len(routed)} Kafka records[/green] "
+                        f"(clean={sum(not r.quarantined for r in routed)}, "
+                        f"dlq={sum(r.quarantined for r in routed)})"
+                    )
+        finally:
+            if sr_client is not None:
+                sr_client.close()
 
     try:
         asyncio.run(_run())
@@ -660,3 +688,92 @@ def connect_edc(
     except EdcNegotiationError as exc:
         console.print(f"[red]EDC negotiation error:[/red] {exc}")
         raise typer.Exit(code=2) from exc
+
+
+@mcp_app.command("serve")
+def mcp_serve(
+    transport: Annotated[
+        str, typer.Option("--transport", help="MCP transport: 'stdio' (default) or 'streamable-http'")
+    ] = "stdio",
+    host: Annotated[str, typer.Option("--host", help="Bind host for streamable-http transport")] = "127.0.0.1",
+    port: Annotated[int, typer.Option("--port", help="Bind port for streamable-http transport")] = 8081,
+    a2a_endpoint: Annotated[
+        str | None, typer.Option("--a2a-endpoint", help="Optional Partner A2A JSON-RPC endpoint URL")
+    ] = None,
+    partner_secret: Annotated[
+        str, typer.Option("--partner-secret", help="Partner HMAC verification secret")
+    ] = "driftbridge-shared-secret",
+    data_dir: Annotated[
+        Path | None, typer.Option("--data-dir", help="Optional persistent Oxigraph + SQLite WAL directory")
+    ] = None,
+) -> None:
+    """Serve DriftBridge LCIM-5 governance tools and PROV-O resources over MCP 2.x."""
+    from driftbridge.adapters.mcp_server import create_mcp_server
+
+    mode = transport.strip().lower()
+    if mode not in ("stdio", "streamable-http"):
+        console.print(
+            f"[red]Invalid --transport {transport!r}. Use 'stdio' or 'streamable-http'.[/red]"
+        )
+        raise typer.Exit(code=2)
+
+    endpoint = a2a_endpoint or os.environ.get("DRIFTBRIDGE_A2A_ENDPOINT")
+    secret = os.environ.get("DRIFTBRIDGE_PARTNER_SECRET", partner_secret)
+    resolved_data_dir = data_dir or (
+        Path(os.environ["DRIFTBRIDGE_DATA_DIR"])
+        if os.environ.get("DRIFTBRIDGE_DATA_DIR")
+        else None
+    )
+    negotiator = A2ASemanticNegotiator(endpoint_url=endpoint) if endpoint else None
+    sidecar = DriftBridgeSidecar(
+        negotiator=negotiator,
+        partner_secret=secret,
+        data_dir=resolved_data_dir,
+    )
+    try:
+        server = create_mcp_server(sidecar)
+        if mode == "stdio":
+            server.run(transport="stdio")
+        else:
+            server.run(transport="streamable-http", host=host, port=port, stateless_http=True)
+    finally:
+        sidecar.close()
+
+
+@mcp_app.command("demo")
+def mcp_demo() -> None:
+    """Run a live MCP 2.x client<->server AI agent safety demo (warm -> ⊥ halt -> repair -> v2 resume)."""
+    import asyncio
+
+    from driftbridge.adapters.mcp_demo import run_mcp_agent_demo
+
+    report = asyncio.run(run_mcp_agent_demo())
+    table = Table(title="DriftBridge Live MCP 2.x AI Agent Safety Demo")
+    table.add_column("Step", justify="right")
+    table.add_column("Raw Supplier")
+    table.add_column("Ver")
+    table.add_column("MCP Translated")
+    table.add_column("Agent Action")
+    table.add_column("Allocation")
+
+    for s in report.steps:
+        if s.step < 8:
+            continue
+        trans_str = f"{s.symbol or '⊥'} (QUARANTINED)" if s.is_quarantined else f"{s.translated_value:.1f} units/h"
+        alloc_str = "HALTED" if s.scheduled_allocation is None else f"{s.scheduled_allocation:.1f} units/h"
+        table.add_row(
+            str(s.step),
+            f"{s.raw_value:.1f}",
+            f"v{s.mapping_version}",
+            trans_str,
+            s.agent_action,
+            alloc_str,
+        )
+
+    console.print(table)
+    console.print(
+        f"[cyan]MCP tools:[/cyan] {len(report.tools_discovered)} | "
+        f"[cyan]Repair verdict:[/cyan] {report.repair_verdict} (v{report.promoted_version}) | "
+        f"[cyan]Corrupted actuations:[/cyan] {report.corrupted_actuations} | "
+        f"[cyan]PROV-O events:[/cyan] {report.provenance_event_count}"
+    )

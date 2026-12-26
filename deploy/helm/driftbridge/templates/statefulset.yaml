@@ -1,0 +1,115 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "driftbridge.fullname" . }}
+  labels:
+    {{- include "driftbridge.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "driftbridge.fullname" . }}
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "driftbridge.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "driftbridge.selectorLabels" . | nindent 8 }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: driftbridge-sidecar
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          command:
+            - driftbridge
+            - sidecar
+            - serve
+            - --host
+            - "0.0.0.0"
+            - --port
+            - {{ .Values.service.port | quote }}
+            - --data-dir
+            - /data
+          ports:
+            - name: http
+              containerPort: {{ .Values.service.port }}
+              protocol: TCP
+          env:
+            - name: DRIFTBRIDGE_DATA_DIR
+              value: /data
+            - name: DRIFTBRIDGE_AUTH_MODE
+              value: {{ .Values.auth.mode | quote }}
+            - name: DRIFTBRIDGE_PROPOSER
+              value: {{ .Values.sidecar.proposer | quote }}
+            {{- if .Values.sidecar.a2aEndpoint }}
+            - name: DRIFTBRIDGE_A2A_ENDPOINT
+              value: {{ .Values.sidecar.a2aEndpoint | quote }}
+            {{- end }}
+            - name: DRIFTBRIDGE_API_TOKENS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "driftbridge.secretName" . }}
+                  key: DRIFTBRIDGE_API_TOKENS
+                  optional: {{ ne .Values.auth.mode "required" }}
+            - name: DRIFTBRIDGE_PARTNER_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "driftbridge.secretName" . }}
+                  key: DRIFTBRIDGE_PARTNER_SECRET
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      {{- if not .Values.persistence.enabled }}
+      volumes:
+        - name: data
+          emptyDir: {}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  {{- if .Values.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          {{- toYaml .Values.persistence.accessModes | nindent 10 }}
+        {{- if .Values.persistence.storageClass }}
+        storageClassName: {{ .Values.persistence.storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size }}
+  {{- end }}

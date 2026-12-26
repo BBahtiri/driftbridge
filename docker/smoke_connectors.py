@@ -26,6 +26,14 @@ from driftbridge.connectors.opcua import (
     OpcUaConnector,
     OpcUaNodeBinding,
 )
+from driftbridge.connectors.schema_registry import (
+    SchemaRegistryClient,
+    encode_confluent_wire_frame,
+)
+from driftbridge.connectors.sparkplug_proto import (
+    decode_sparkplug_payload,
+    encode_sparkplug_payload,
+)
 from driftbridge.core.models import ImpactLevel, MappingRecord
 from driftbridge.negotiation.a2a_protocol import A2ASemanticNegotiator
 from driftbridge.negotiation.responder import PartnerSemanticResponder
@@ -139,7 +147,7 @@ async def verify_live_opcua() -> None:
             assert good_dv.StatusCode.value == ua.StatusCodes.Good
             assert float(good_dv.Value.Value) == 100.0
 
-    print("[PASS] 1/3 Live OPC UA Server: warm -> BadDataUnavailable (⊥) -> v2 Good")
+    print("[PASS] 1/5 Live OPC UA Server: warm -> BadDataUnavailable (⊥) -> v2 Good")
 
 
 def verify_live_mqtt_mosquitto(host: str, port: int) -> None:
@@ -290,7 +298,7 @@ def verify_live_mqtt_mosquitto(host: str, port: int) -> None:
         verifier.disconnect()
 
     print(
-        f"[PASS] 2/3 Live Mosquitto MQTT/Sparkplug B ({host}:{port}): "
+        f"[PASS] 2/5 Live Mosquitto MQTT/Sparkplug B JSON ({host}:{port}): "
         "DBIRTH alias -> 10 GOOD -> BAD_SEMANTIC_DRIFT (⊥) -> v2 GOOD"
     )
 
@@ -442,8 +450,251 @@ async def verify_live_kafka_redpanda(bootstrap_servers: str) -> None:
     assert dlq_hdrs["traceparent"] == tp_val
 
     print(
-        f"[PASS] 3/3 Live Redpanda Kafka DLQ ({bootstrap_servers}): "
+        f"[PASS] 3/5 Live Redpanda Kafka DLQ ({bootstrap_servers}): "
         "11 clean ACTIVE on output_topic, 1 ⊥ isolated on quarantine DLQ with traceparent"
+    )
+
+
+def verify_live_mqtt_sparkplug_protobuf(host: str, port: int) -> None:
+    import paho.mqtt.client as mqtt
+
+    _wait_for_tcp(host, port)
+    run_id = uuid.uuid4().hex[:8]
+    mid = f"live:mqtt:proto:{run_id}"
+    iri = f"urn:live:mqtt:proto:{run_id}"
+    out_topic = f"spBv1.0/plantProto/DDATA/driftbridge/press_{run_id}"
+    birth_topic = f"spBv1.0/plantProto/DBIRTH/edge01/press_{run_id}"
+    data_topic = f"spBv1.0/plantProto/DDATA/edge01/press_{run_id}"
+
+    sidecar, responder = _make_shift_to_hour_sidecar(
+        mapping_id=mid, source_iri=iri, secret="live-proto-secret"
+    )
+    processor = SparkplugBridgeProcessor(
+        target=InProcessSidecarTarget(sidecar),
+        bindings=[
+            SparkplugMetricBinding(
+                mapping_id=mid,
+                metric_name="capacity",
+                source_iri=iri,
+                output_topic=out_topic,
+                reference_metrics={"delivered_units": "delivered_units"},
+            )
+        ],
+    )
+
+    received: queue.Queue[bytes] = queue.Queue()
+    sub_ready = threading.Event()
+    verifier = mqtt.Client(
+        callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
+        client_id=f"driftbridge-proto-ver-{run_id}",
+    )
+
+    def _on_connect(cl: Any, _ud: Any, _fl: Any, rc: Any, _pr: Any) -> None:
+        if not getattr(rc, "is_failure", False):
+            cl.subscribe(out_topic, qos=1)
+            sub_ready.set()
+
+    verifier.on_connect = _on_connect
+    verifier.on_message = lambda _cl, _ud, msg: received.put(bytes(msg.payload))
+    verifier.connect(host, port, keepalive=30)
+    verifier.loop_start()
+
+    pub = mqtt.Client(
+        callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
+        client_id=f"driftbridge-proto-pub-{run_id}",
+    )
+    pub_ready = threading.Event()
+    pub.on_connect = lambda *_a: pub_ready.set()
+    pub.connect(host, port, keepalive=30)
+    pub.loop_start()
+
+    connector = MqttSparkplugConnector(
+        broker_host=host,
+        broker_port=port,
+        subscribe_topics=[f"spBv1.0/plantProto/+/edge01/press_{run_id}"],
+        processor=processor,
+        client_id=f"driftbridge-proto-bridge-{run_id}",
+    )
+
+    try:
+        assert sub_ready.wait(timeout=10.0)
+        assert pub_ready.wait(timeout=10.0)
+        with connector:
+            time.sleep(0.15)
+            birth_wire = encode_sparkplug_payload(
+                {
+                    "timestamp": 1766664000000,
+                    "metrics": [
+                        {"name": "capacity", "alias": 1, "value": 800.0},
+                        {"name": "delivered_units", "alias": 2, "value": 95.0},
+                    ],
+                }
+            )
+            pub.publish(birth_topic, birth_wire, qos=1).wait_for_publish()
+            dec0 = decode_sparkplug_payload(received.get(timeout=10.0))
+            assert dec0["metrics"][0]["is_null"] is False and dec0["metrics"][0]["value"] == 100.0
+
+            for i in range(9):
+                d_wire = encode_sparkplug_payload(
+                    {
+                        "timestamp": 1766664060000 + i * 60000,
+                        "metrics": [
+                            {"alias": 1, "value": 800.0},
+                            {"alias": 2, "value": 95.0},
+                        ],
+                    }
+                )
+                pub.publish(data_topic, d_wire, qos=1).wait_for_publish()
+                dec = decode_sparkplug_payload(received.get(timeout=10.0))
+                assert dec["metrics"][0]["value"] == 100.0
+
+            responder.register_field_semantics(
+                iri=iri,
+                model_version="1.0.0",
+                metadata={"unit": "{units}/h", "time_base": "1h"},
+            )
+            drift_wire = encode_sparkplug_payload(
+                {
+                    "timestamp": 1766664700000,
+                    "metrics": [
+                        {"alias": 1, "value": 100.0},
+                        {"alias": 2, "value": 95.0},
+                    ],
+                }
+            )
+            pub.publish(data_topic, drift_wire, qos=1).wait_for_publish()
+            dec_drift = decode_sparkplug_payload(received.get(timeout=10.0))
+            dm = dec_drift["metrics"][0]
+            assert dm["is_null"] is True
+            assert dm["value"] is None
+            assert dm["properties"]["quality"] == "BAD_SEMANTIC_DRIFT"
+            assert dm["properties"]["symbol"] == "⊥"
+
+            pub.publish(data_topic, drift_wire, qos=1).wait_for_publish()
+            dec_rec = decode_sparkplug_payload(received.get(timeout=10.0))
+            rm = dec_rec["metrics"][0]
+            assert rm["is_null"] is False
+            assert rm["value"] == 100.0
+            assert rm["properties"]["mapping_version"] == "2"
+    finally:
+        pub.loop_stop()
+        pub.disconnect()
+        verifier.loop_stop()
+        verifier.disconnect()
+
+    print(
+        f"[PASS] 4/5 Live Mosquitto Binary Sparkplug B Protobuf ({host}:{port}): "
+        "binary DBIRTH alias -> 10 GOOD -> binary is_null=True (⊥) -> binary v2 GOOD"
+    )
+
+
+async def verify_live_kafka_avro_schema_registry(
+    bootstrap_servers: str, schema_registry_url: str
+) -> None:
+    from aiokafka import AIOKafkaProducer
+
+    sr_host_port = schema_registry_url.replace("http://", "").replace("https://", "").split("/")[0]
+    sr_host, sr_port_s = sr_host_port.split(":", 1)
+    _wait_for_tcp(sr_host, int(sr_port_s))
+
+    run_id = uuid.uuid4().hex[:8]
+    raw_topic = f"supplier.capacity.avro.{run_id}"
+    clean_topic = f"assembler.capacity.avro.clean.{run_id}"
+    dlq_topic = f"assembler.capacity.avro.dlq.{run_id}"
+    mid = f"live:kafka:avro:{run_id}"
+    iri = f"urn:live:kafka:avro:{run_id}"
+
+    avro_schema = {
+        "type": "record",
+        "name": "CapacityAvro",
+        "namespace": "io.driftbridge.live",
+        "fields": [
+            {"name": "mapping_id", "type": "string"},
+            {"name": "source_iri", "type": "string"},
+            {"name": "raw_value", "type": "double"},
+            {"name": "source_model_version", "type": "string", "default": "1.0.0"},
+            {"name": "reference_signals", "type": {"type": "map", "values": "double"}},
+        ],
+    }
+
+    sidecar, responder = _make_shift_to_hour_sidecar(
+        mapping_id=mid, source_iri=iri, secret="live-avro-secret"
+    )
+
+    with SchemaRegistryClient(schema_registry_url) as sr:
+        schema_id = sr.register_schema(f"{raw_topic}-value", avro_schema, schema_type="AVRO")
+
+        producer = AIOKafkaProducer(bootstrap_servers=bootstrap_servers)
+        await producer.start()
+        try:
+            for _ in range(10):
+                wire = encode_confluent_wire_frame(
+                    {
+                        "mapping_id": mid,
+                        "source_iri": iri,
+                        "raw_value": 800.0,
+                        "source_model_version": "1.0.0",
+                        "reference_signals": {"delivered_units": 95.0},
+                    },
+                    schema_id=schema_id,
+                    schema_type="AVRO",
+                    schema=avro_schema,
+                )
+                await producer.send_and_wait(raw_topic, value=wire)
+        finally:
+            await producer.stop()
+
+        processor = KafkaStreamProcessor(
+            target=InProcessSidecarTarget(sidecar),
+            output_topic=clean_topic,
+            quarantine_topic=dlq_topic,
+            schema_registry=sr,
+        )
+        bridge = AsyncKafkaDriftBridge(
+            bootstrap_servers=bootstrap_servers,
+            input_topic=raw_topic,
+            group_id=f"driftbridge-avro-{run_id}",
+            processor=processor,
+        )
+        async with bridge:
+            warm = await bridge.run_batch(max_records=10, timeout_ms=10000)
+            assert len(warm) == 10 and all(not r.quarantined for r in warm)
+
+            responder.register_field_semantics(
+                iri=iri,
+                model_version="1.0.0",
+                metadata={"unit": "{units}/h", "time_base": "1h"},
+            )
+            producer2 = AIOKafkaProducer(bootstrap_servers=bootstrap_servers)
+            await producer2.start()
+            try:
+                for _ in range(2):
+                    drift_wire = encode_confluent_wire_frame(
+                        {
+                            "mapping_id": mid,
+                            "source_iri": iri,
+                            "raw_value": 100.0,
+                            "source_model_version": "1.0.0",
+                            "reference_signals": {"delivered_units": 95.0},
+                        },
+                        schema_id=schema_id,
+                        schema_type="AVRO",
+                        schema=avro_schema,
+                    )
+                    await producer2.send_and_wait(raw_topic, value=drift_wire)
+            finally:
+                await producer2.stop()
+
+            post = await bridge.run_batch(max_records=2, timeout_ms=10000)
+            assert len(post) == 2
+            assert post[0].quarantined is True and post[0].topic == dlq_topic
+            assert dict(post[0].headers)["driftbridge-schema-id"] == str(schema_id).encode()
+            assert post[1].quarantined is False and post[1].topic == clean_topic
+            assert json.loads(post[1].value.decode("utf-8"))["mapping_version"] == 2
+
+    print(
+        f"[PASS] 5/5 Live Redpanda Schema Registry + 5-Byte Avro ({schema_registry_url}): "
+        f"registered schema_id={schema_id}, 10 clean -> ⊥ DLQ -> v2 clean"
     )
 
 
@@ -451,11 +702,14 @@ async def main() -> None:
     mqtt_host = os.environ.get("DRIFTBRIDGE_MQTT_HOST", "127.0.0.1")
     mqtt_port = int(os.environ.get("DRIFTBRIDGE_MQTT_PORT", "1883"))
     kafka_bootstrap = os.environ.get("DRIFTBRIDGE_KAFKA_BOOTSTRAP", "127.0.0.1:19092")
+    schema_registry_url = os.environ.get("DRIFTBRIDGE_SCHEMA_REGISTRY_URL", "http://127.0.0.1:18081")
 
     await verify_live_opcua()
     verify_live_mqtt_mosquitto(mqtt_host, mqtt_port)
     await verify_live_kafka_redpanda(kafka_bootstrap)
-    print("ALL 3 LIVE INDUSTRIAL CONNECTOR E2E CHECKS PASSED!")
+    verify_live_mqtt_sparkplug_protobuf(mqtt_host, mqtt_port)
+    await verify_live_kafka_avro_schema_registry(kafka_bootstrap, schema_registry_url)
+    print("ALL 5 LIVE INDUSTRIAL CONNECTOR E2E CHECKS PASSED!")
 
 
 if __name__ == "__main__":
