@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import pytest
 from typer.testing import CliRunner
 
@@ -9,6 +11,11 @@ from driftbridge.adapters.mcp_demo import McpAgentDemoReport, run_mcp_agent_demo
 from driftbridge.cli import app
 
 runner = CliRunner()
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text)
 
 
 @pytest.mark.asyncio
@@ -37,20 +44,22 @@ async def test_live_mcp_agent_demo_halts_on_bottom_repairs_and_resumes_v2() -> N
 def test_cli_mcp_serve_help_and_mcp_demo_command() -> None:
     mcp_help = runner.invoke(app, ["mcp", "--help"])
     assert mcp_help.exit_code == 0, mcp_help.output
-    assert "serve" in mcp_help.output
-    assert "demo" in mcp_help.output
+    mcp_help_plain = _strip_ansi(mcp_help.output)
+    assert "serve" in mcp_help_plain
+    assert "demo" in mcp_help_plain
 
     serve_help = runner.invoke(app, ["mcp", "serve", "--help"])
     assert serve_help.exit_code == 0, serve_help.output
-    assert "--transport" in serve_help.output
+    assert "--transport" in _strip_ansi(serve_help.output)
 
     demo_res = runner.invoke(app, ["mcp", "demo"])
     assert demo_res.exit_code == 0, demo_res.output
-    assert "HALT_ACTUATION" in demo_res.output
-    assert "PROMOTE" in demo_res.output
+    demo_plain = _strip_ansi(demo_res.output)
+    assert "HALT_ACTUATION" in demo_plain
+    assert "PROMOTE" in demo_plain
 
 
 def test_cli_connect_kafka_exposes_schema_registry_flag() -> None:
     res = runner.invoke(app, ["connect", "kafka", "--help"])
     assert res.exit_code == 0, res.output
-    assert "--schema-registry-url" in res.output
+    assert "--schema-registry-url" in _strip_ansi(res.output)
