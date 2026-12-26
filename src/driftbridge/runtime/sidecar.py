@@ -427,6 +427,8 @@ class DriftBridgeSidecar:
         return decision
 
     def approve_repair(self, mapping_id: str, steward: str) -> MappingRecord:
+        from driftbridge.runtime.auth import sign_steward_receipt
+
         decision = self._pending_decisions.get(mapping_id)
         if decision is None or decision.prospective_record is None:
             raise ValueError(f"No pending repair candidate awaiting approval for {mapping_id!r}.")
@@ -435,6 +437,25 @@ class DriftBridgeSidecar:
             decision.prospective_record,
             actor=steward,
             reason=f"Approved by steward {steward!r}",
+        )
+        receipt = sign_steward_receipt(
+            mapping_id=mapping_id,
+            version=promoted.version,
+            action="APPROVE",
+            steward=steward,
+            signing_secret=self._partner_secret,
+        )
+        self.registry.provenance.record_event(
+            entity_iri=promoted.resource_iri,
+            agent_iri=steward,
+            action="STEWARD_APPROVE_REPAIR",
+            details={
+                "mapping_id": mapping_id,
+                "version": promoted.version,
+                "steward": steward,
+                "approval_receipt": receipt,
+                "transform_expr": promoted.transform_expr,
+            },
         )
         self.detector.rebaseline(mapping_id, preserve_mapped_baseline=True)
         self._persist_baseline(mapping_id)
@@ -445,6 +466,8 @@ class DriftBridgeSidecar:
         return promoted
 
     def reject_repair(self, mapping_id: str, steward: str, reason: str) -> MappingRecord:
+        from driftbridge.runtime.auth import sign_steward_receipt
+
         self._pending_decisions.pop(mapping_id, None)
         if self._state_store is not None:
             self._state_store.delete_pending_decision(mapping_id)
@@ -453,6 +476,25 @@ class DriftBridgeSidecar:
             MappingStatus.QUARANTINED,
             reason=f"Rejected by steward {steward!r}: {reason}",
             actor=steward,
+        )
+        receipt = sign_steward_receipt(
+            mapping_id=mapping_id,
+            version=rec.version,
+            action="REJECT",
+            steward=steward,
+            signing_secret=self._partner_secret,
+        )
+        self.registry.provenance.record_event(
+            entity_iri=rec.resource_iri,
+            agent_iri=steward,
+            action="STEWARD_REJECT_REPAIR",
+            details={
+                "mapping_id": mapping_id,
+                "version": rec.version,
+                "steward": steward,
+                "reason": reason,
+                "approval_receipt": receipt,
+            },
         )
         self.health_channel.update_status(mapping_id, MappingStatus.QUARANTINED)
         return rec
