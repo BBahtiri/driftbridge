@@ -7,6 +7,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
+from driftbridge import __version__
 from driftbridge.core.models import MappingRecord, MappingStatus, SignalObservation
 from driftbridge.runtime.sidecar import DriftBridgeSidecar
 
@@ -24,7 +25,7 @@ def create_sidecar_app(sidecar: DriftBridgeSidecar) -> FastAPI:
     """Build a FastAPI application wrapping a DriftBridgeSidecar instance."""
     app = FastAPI(
         title="DriftBridge Sidecar API",
-        version="0.1.0",
+        version=__version__,
         description="LCIM Level 5 Runtime Semantic-Drift Detection, Quarantine (⊥), and Governed Repair",
     )
 

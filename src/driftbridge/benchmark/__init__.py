@@ -2,7 +2,12 @@
 
 from driftbridge.benchmark.metrics import LeaderboardReport, ScenarioMetrics, StrategySummary
 from driftbridge.benchmark.runner import DriftBenchRunner
-from driftbridge.benchmark.scenarios import ALL_SCENARIOS, DriftScenario
+from driftbridge.benchmark.scenarios import (
+    ALL_SCENARIOS,
+    V01_SCENARIOS,
+    V02_HARD_SCENARIOS,
+    DriftScenario,
+)
 
 __all__ = [
     "ALL_SCENARIOS",
@@ -11,4 +16,6 @@ __all__ = [
     "LeaderboardReport",
     "ScenarioMetrics",
     "StrategySummary",
+    "V01_SCENARIOS",
+    "V02_HARD_SCENARIOS",
 ]

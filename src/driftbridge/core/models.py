@@ -149,6 +149,7 @@ class BaselineSnapshot(BaseModel):
     mapped_min: float
     mapped_max: float
     ref_ratios: dict[str, float] = Field(default_factory=dict)
+    ref_ratio_sigmas: dict[str, float] = Field(default_factory=dict)
     baseline_sign: int | None = Field(default=None)
 
 

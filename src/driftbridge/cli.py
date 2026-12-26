@@ -153,12 +153,74 @@ def bench_run(
     md_out: Annotated[
         Path | None, typer.Option("--md-out", help="Write Markdown leaderboard report")
     ] = None,
+    suite: Annotated[
+        str, typer.Option("--suite", help="Scenario suite: all (22), v01 (14), or v02 (8 hard)")
+    ] = "all",
+    seeds: Annotated[
+        int, typer.Option("--seeds", min=1, help="Number of random seeds per scenario")
+    ] = 1,
+    live_anthropic: Annotated[
+        bool,
+        typer.Option(
+            "--live-anthropic",
+            help="Include live Anthropic API ablation baselines (requires ANTHROPIC_API_KEY)",
+        ),
+    ] = False,
+    anthropic_model: Annotated[
+        str,
+        typer.Option("--anthropic-model", help="Anthropic model ID for --live-anthropic"),
+    ] = "claude-haiku-5-5",
 ) -> None:
-    """Run the full 14-scenario x 3-baseline DriftBench-L5 evaluation suite."""
-    from driftbridge.benchmark.runner import DriftBenchRunner
+    """Run the DriftBench-L5 v0.2 federated semantic-drift benchmark suite."""
+    from functools import partial
 
-    runner = DriftBenchRunner()
-    report = runner.run_all()
+    from driftbridge.benchmark.runner import DriftBenchRunner
+    from driftbridge.benchmark.scenarios import ALL_SCENARIOS, V01_SCENARIOS, V02_HARD_SCENARIOS
+
+    suite_key = suite.strip().lower()
+    if suite_key == "all":
+        scenarios = ALL_SCENARIOS
+    elif suite_key == "v01":
+        scenarios = V01_SCENARIOS
+    elif suite_key == "v02":
+        scenarios = V02_HARD_SCENARIOS
+    else:
+        console.print(f"[red]Invalid --suite value {suite!r}. Use 'all', 'v01', or 'v02'.[/red]")
+        raise typer.Exit(code=2)
+
+    extra_runners = None
+    client = None
+    if live_anthropic:
+        from driftbridge.benchmark.llm_baselines import (
+            run_anthropic_llm_unconstrained,
+            run_anthropic_llm_with_driftbridge_gate,
+        )
+        from driftbridge.repair.llm_proposer import (
+            AnthropicMessagesClient,
+            load_anthropic_api_key,
+        )
+
+        api_key = load_anthropic_api_key()
+        if not api_key:
+            console.print(
+                "[red]ANTHROPIC_API_KEY not found in environment or ~/.config/driftbridge/anthropic.env.[/red]"
+            )
+            raise typer.Exit(code=1)
+        client = AnthropicMessagesClient(api_key=api_key, model=anthropic_model)
+        extra_runners = {
+            "anthropic_llm_unconstrained": partial(run_anthropic_llm_unconstrained, client=client),
+            "anthropic_llm_with_driftbridge_gate": partial(
+                run_anthropic_llm_with_driftbridge_gate, client=client
+            ),
+        }
+
+    try:
+        runner = DriftBenchRunner(scenarios=scenarios, extra_runners=extra_runners)
+        report = runner.run_all(seeds=seeds)
+    finally:
+        if client is not None:
+            client.close()
+
     console.print(runner.render_rich_table(report))
 
     if json_out is not None:

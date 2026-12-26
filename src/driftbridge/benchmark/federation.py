@@ -1,4 +1,4 @@
-"""Two-company federated twin step generator, corrupted-plan evaluator, and contextual RL scheduler."""
+"""Federated twin step generator supporting BaSyx AAS, NGSI-LD, Catena-X SAMM, creeping drift, and multi-seed sweeps."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import numpy as np
 
 from driftbridge.adapters.aas_basyx import BaSyxAASAdapter, PropertySpec
 from driftbridge.adapters.ngsi_ld import NgsiLdAdapter
+from driftbridge.adapters.samm_catenax import SammAspectAdapter
 from driftbridge.benchmark.scenarios import DriftScenario, StreamScenarioSpec
 from driftbridge.core.models import SignalObservation, ValueType
 
@@ -39,7 +40,6 @@ class ContextualRLScheduler:
         ground_truth_signal: float,
         update_allowed: bool,
     ) -> None:
-        """Update allocation weight from observed signal vs realized oracle target."""
         if not update_allowed or observed_signal is None:
             return
         scale = max(abs(ground_truth_signal), 1.0)
@@ -47,7 +47,6 @@ class ContextualRLScheduler:
         target_norm = self.ORACLE_THETA * (ground_truth_signal / scale)
         pred_norm = self.theta * x_norm
         grad = (target_norm - pred_norm) * x_norm
-        # Clamp single-step update to avoid overflow under 1000x unit drift while reflecting real distortion
         delta = float(np.clip(self.lr * grad, -0.05, 0.05))
         self.theta = float(np.clip(self.theta + delta, -5.0, 5.0))
 
@@ -67,7 +66,6 @@ def is_plan_corrupted(
 ) -> bool:
     """Uniform DriftBench-L5 corrupted-plan criterion (>10% target deviation or unresolved IRI conflict)."""
     if translated_value is None:
-        # Quarantined (⊥) -> safe hold, NOT a corrupted plan!
         return False
 
     if value_type == ValueType.CATEGORICAL:
@@ -77,19 +75,23 @@ def is_plan_corrupted(
 
     gt = float(ground_truth)
     val = float(translated_value)
-    # Sign mismatch on non-zero signal is always corrupted
     if abs(gt) > 1e-6 and ((gt > 0 and val < 0) or (gt < 0 and val > 0)):
         return True
     rel_err = abs(val - gt) / max(abs(gt), 1.0)
     return rel_err > 0.10
 
 
-def generate_scenario_trace(scenario: DriftScenario) -> list[StepFrame]:
-    """Deterministically generate all T simulation steps, using real BaSyx AAS and NGSI-LD adapters."""
-    rng = np.random.default_rng(scenario.seed)
+def generate_scenario_trace(
+    scenario: DriftScenario,
+    *,
+    seed_override: int | None = None,
+) -> list[StepFrame]:
+    """Deterministically generate all T simulation steps across BaSyx AAS, NGSI-LD, and Catena-X SAMM."""
+    rng = np.random.default_rng(scenario.seed if seed_override is None else seed_override)
     t0 = datetime(2026, 12, 25, 12, 0, 0, tzinfo=UTC)
     aas_adapter = BaSyxAASAdapter()
     ngsi_adapter = NgsiLdAdapter()
+    samm_adapter = SammAspectAdapter()
 
     frames: list[StepFrame] = []
     for step in range(scenario.total_steps):
@@ -110,6 +112,7 @@ def generate_scenario_trace(scenario: DriftScenario) -> list[StepFrame]:
                 rng=rng,
                 aas_adapter=aas_adapter,
                 ngsi_adapter=ngsi_adapter,
+                samm_adapter=samm_adapter,
             )
             observations[stream.mapping_id] = obs
             ground_truths[stream.mapping_id] = gt
@@ -137,11 +140,11 @@ def _generate_stream_step(
     rng: np.random.Generator,
     aas_adapter: BaSyxAASAdapter,
     ngsi_adapter: NgsiLdAdapter,
+    samm_adapter: SammAspectAdapter,
 ) -> tuple[SignalObservation, float | str, str]:
     init_m = stream.initial_mapping
     model_ver = stream.post_model_version if post else init_m.source_model_version
 
-    # Categorical NGSI-LD stream (S07)
     if init_m.value_type == ValueType.CATEGORICAL:
         gt_str = str(stream.base_target_value)
         ctx_iri = (
@@ -174,7 +177,6 @@ def _generate_stream_step(
             )
         return obs, gt_str, ctx_iri
 
-    # Numeric stream
     base_gt = float(stream.base_target_value)
     if post:
         if stream.post_target_ramp_max is not None:
@@ -185,18 +187,27 @@ def _generate_stream_step(
     else:
         target_scale = 1.0
 
-    # Small realistic operating fluctuation around true physical target
     true_target = base_gt * target_scale * (1.0 + float(rng.normal(0.0, stream.noise_rel_std)))
 
     if post:
-        raw_val = true_target * stream.post_raw_scale + stream.post_raw_offset
+        creep_mult = 1.0
+        if stream.creeping_drift_per_step > 0.0:
+            k = step - drift_step + 1
+            creep_mult = 1.0 + stream.creeping_drift_per_step * k
+            if stream.creeping_drift_max_mult is not None:
+                creep_mult = min(creep_mult, stream.creeping_drift_max_mult)
+        raw_val = (true_target * stream.post_raw_scale * creep_mult) + stream.post_raw_offset
     else:
         raw_val = true_target * stream.pre_raw_scale + stream.pre_raw_offset
 
-    # Correlated physical reference signals reflect true physical target with small independent sensor jitter
+    if stream.raw_noise_rel_std > 0.0:
+        raw_val = raw_val * (1.0 + float(rng.normal(0.0, stream.raw_noise_rel_std)))
+
     refs: dict[str, float] = {}
     for ref_name, ref_ratio in stream.reference_ratios.items():
-        refs[ref_name] = true_target * ref_ratio * (1.0 + float(rng.normal(0.0, 0.008)))
+        refs[ref_name] = true_target * ref_ratio * (
+            1.0 + float(rng.normal(0.0, stream.ref_noise_rel_std))
+        )
 
     if stream.protocol == "basyx_aas":
         unit_tag = (
@@ -221,6 +232,31 @@ def _generate_stream_step(
             mapping_id=stream.mapping_id,
             reference_signals=refs,
             timestamp=ts,
+        )
+    elif stream.protocol == "samm_catenax":
+        aspect_urn = (
+            stream.samm_aspect_urn_post
+            if (post and stream.samm_aspect_urn_post is not None)
+            else (stream.samm_aspect_urn_pre or "urn:samm:io.catenax.aspect:1.0.0#Aspect")
+        )
+        unit_tag = (
+            stream.post_source_unit_tag
+            if (post and stream.post_source_unit_tag is not None)
+            else init_m.source_unit
+        )
+        payload = samm_adapter.build_aspect_payload(
+            aspect_urn=aspect_urn,
+            property_name=stream.attribute_name,
+            value=float(raw_val),
+            unit=unit_tag,
+        )
+        obs = samm_adapter.extract_observation(
+            payload,
+            property_name=stream.attribute_name,
+            mapping_id=stream.mapping_id,
+            reference_signals=refs,
+            timestamp=ts,
+            include_unit_tag=True,
         )
     else:
         obs = SignalObservation(

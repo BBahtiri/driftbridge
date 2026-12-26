@@ -15,6 +15,7 @@ from driftbridge.adapters.rl_protection import (
     MappingHealthState,
     PolicyUpdateGate,
 )
+from driftbridge.adapters.samm_catenax import SammAspectAdapter
 
 __all__ = [
     "BaSyxAASAdapter",
@@ -27,5 +28,6 @@ __all__ = [
     "NgsiLdAdapter",
     "PolicyUpdateGate",
     "PropertySpec",
+    "SammAspectAdapter",
     "create_mcp_server",
 ]
