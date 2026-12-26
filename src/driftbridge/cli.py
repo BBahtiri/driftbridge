@@ -447,7 +447,7 @@ def connect_opcua(
     )
 
     async def _run() -> None:
-        with HttpSidecarTarget(sidecar_url, api_key=resolved_key) as target:
+        with HttpSidecarTarget(sidecar_url, api_token=resolved_key) as target:
             connector = OpcUaConnector(endpoint_url=endpoint, bindings=[binding], target=target)
             async with connector:
                 await connector.run_loop(interval_s=interval, max_ticks=max_ticks)
@@ -504,7 +504,7 @@ def connect_mqtt(
         reference_metrics=refs,
     )
     try:
-        with HttpSidecarTarget(sidecar_url, api_key=resolved_key) as target:
+        with HttpSidecarTarget(sidecar_url, api_token=resolved_key) as target:
             processor = SparkplugBridgeProcessor(target=target, bindings=[binding])
             connector = MqttSparkplugConnector(
                 broker_host=broker_host,
@@ -566,7 +566,7 @@ def connect_kafka(
     resolved_key = api_key or os.environ.get("DRIFTBRIDGE_API_KEY")
 
     async def _run() -> None:
-        with HttpSidecarTarget(sidecar_url, api_key=resolved_key) as target:
+        with HttpSidecarTarget(sidecar_url, api_token=resolved_key) as target:
             processor = KafkaStreamProcessor(
                 target=target,
                 output_topic=output_topic,
@@ -590,7 +590,7 @@ def connect_kafka(
 
     try:
         asyncio.run(_run())
-    except OptionalDependencyError as exc:
+    except (OptionalDependencyError, ValueError) as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=2) from exc
 
@@ -623,7 +623,11 @@ def connect_edc(
     import time
 
     from driftbridge.connectors.base import HttpSidecarTarget
-    from driftbridge.connectors.catenax_edc import CatenaXEdcConnector, EdcAssetBinding
+    from driftbridge.connectors.catenax_edc import (
+        CatenaXEdcConnector,
+        EdcAssetBinding,
+        EdcNegotiationError,
+    )
 
     resolved_key = api_key or os.environ.get("DRIFTBRIDGE_API_KEY")
     resolved_edc_key = edc_api_key or os.environ.get("DRIFTBRIDGE_EDC_API_KEY")
@@ -635,16 +639,24 @@ def connect_edc(
         property_name=property_name,
         target_unit=target_unit,
     )
-    with (
-        HttpSidecarTarget(sidecar_url, api_key=resolved_key) as target,
-        CatenaXEdcConnector(
-            management_url=management_url,
-            target=target,
-            api_key=resolved_edc_key,
-        ) as connector,
-    ):
-        for tick in range(max_ticks):
-            outcome, consumer_aspect = connector.poll_binding(binding)
-            console.print(json.dumps({"tick": tick, "quarantined": outcome.quarantined, "aspect": consumer_aspect}))
-            if tick + 1 < max_ticks:
-                time.sleep(interval)
+    try:
+        with (
+            HttpSidecarTarget(sidecar_url, api_token=resolved_key) as target,
+            CatenaXEdcConnector(
+                management_url=management_url,
+                target=target,
+                api_key=resolved_edc_key,
+            ) as connector,
+        ):
+            for tick in range(max_ticks):
+                outcome, consumer_aspect = connector.poll_binding(binding)
+                console.print(
+                    json.dumps(
+                        {"tick": tick, "quarantined": outcome.quarantined, "aspect": consumer_aspect}
+                    )
+                )
+                if tick + 1 < max_ticks:
+                    time.sleep(interval)
+    except EdcNegotiationError as exc:
+        console.print(f"[red]EDC negotiation error:[/red] {exc}")
+        raise typer.Exit(code=2) from exc

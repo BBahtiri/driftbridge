@@ -104,7 +104,7 @@ driftbridge bench run --suite v02
 driftbridge bench run --live-anthropic --anthropic-model claude-haiku-5-5 \
   --json-out results/leaderboard_v02_anthropic.json --md-out results/leaderboard_v02_anthropic.md
 
-# Run the complete offline unit & integration test suite (82 tests, zero API keys required)
+# Run the complete offline unit & integration test suite (112 tests, zero API keys required)
 pytest -v
 ```
 
@@ -211,9 +211,55 @@ docker compose -f docker/docker-compose.yml down -v
 
 ---
 
-## External Telemetry Datasets (License Cleanliness)
+## Industrial OT/IT Connectors & Live Broker Pilot (`v0.4.0`)
 
-DriftBridge is licensed under **Apache-2.0** and never vendors non-commercial research datasets (such as BATS v1.0, CC-BY-NC-4.0). Use `driftbridge.benchmark.datasets.load_telemetry_csv_or_synthetic(csv_path=...)` to benchmark against local CSV exports from Brick/BATS/plant historians at runtime with an automatic seeded synthetic fallback.
+Install optional industrial transport SDKs (`asyncua`, `paho-mqtt`, `aiokafka`) while keeping base `driftbridge` lightweight:
+
+```bash
+pip install -e ".[connectors,dev]"
+```
+
+| Protocol / Dataspace | Module & CLI | Fail-Closed `⊥` Behavior |
+|---|---|---|
+| **OPC UA** (`asyncua`) | `driftbridge.connectors.OpcUaConnector` / `driftbridge connect opcua` | Writes explicit OPC UA `StatusCodes.BadDataUnavailable` + `NaN` (never coerces `⊥` to `0.0`) |
+| **MQTT / Sparkplug B** (`paho-mqtt`) | `driftbridge.connectors.MqttSparkplugConnector` / `driftbridge connect mqtt` | Caches `NBIRTH`/`DBIRTH` numeric metric aliases & units; emits `is_null: true`, `quality: "BAD_SEMANTIC_DRIFT"`, `symbol: "⊥"` |
+| **Apache Kafka / Redpanda** (`aiokafka`) | `driftbridge.connectors.AsyncKafkaDriftBridge` / `driftbridge connect kafka` | Strict **Quarantine Dead-Letter Topic isolation** (`output_topic` receives only `ACTIVE`; `quarantine_topic` receives `⊥` with `driftbridge-symbol: ⊥` and preserved `traceparent` headers) |
+| **Catena-X EDC v3** (`httpx`) | `driftbridge.connectors.CatenaXEdcConnector` / `driftbridge connect edc` | Runs Catalog → Contract Negotiation → cached/auto-refreshed EDR DataAddress (secret-redacted) → SAMM 2.2.0 Aspect pull → `QUARANTINED_BOTTOM` (`⊥`) wrapping |
+
+Run the live broker verification against real **Eclipse Mosquitto** (`1883`), **Redpanda** Kafka (`19092`), and an embedded **OPC UA** server:
+
+```bash
+docker compose -f docker/docker-compose.connectors.yml up -d --wait
+python docker/smoke_connectors.py
+docker compose -f docker/docker-compose.connectors.yml down -v
+```
+
+---
+
+## W3C Brick Schema & Plant-Historian / BATS Benchmark (`driftbridge bench historian`)
+
+DriftBridge is licensed under **Apache-2.0** and never vendors non-commercial research datasets (such as BATS v1.0, CC-BY-NC-4.0). `driftbridge.benchmark.historian_harness` parses real W3C **Brick Schema `.ttl`** RDF graphs (`rdflib`) to auto-discover `brick:Point` QUDT→UCUM units and co-located physical reference sensors, and supports both a license-clean built-in 4-scenario HVAC/Chiller suite and local CSV historian replay (with `NaN`/`±Inf` dropout resilience):
+
+```bash
+# Run the built-in 4-scenario W3C Brick HVAC/Chiller historian benchmark
+driftbridge bench historian --json-out results/historian_v04.json --md-out results/historian_v04.md
+
+# Or replay your own local BATS v1.0 / plant-historian CSV + Brick .ttl graph
+driftbridge bench historian \
+  --brick-ttl building.ttl \
+  --csv bldg01_ahu_temp.csv \
+  --value-col AHU_01_Zone_Temp \
+  --ref-col AHU_01_Supply_Temp \
+  --inject-drift degC_to_degF
+```
+
+### Verified `DriftBench-L5-Historian v0.4 (Brick)` Results (4 Scenarios)
+
+| Strategy | Detected | Repaired | Corrupted Plans | False-Alarm Rate | Unsafe Promotions | Max Disclosure | p50 (ms) | p99 (ms) | Mean RL Error |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `static_mapping` | 0/3 | 0/3 | 231 (72.2%) | 0.0% | 0 | 0u | 0.042 | 0.131 | 0.3322 |
+| `unconstrained_llm_repair` | 2/3 | 2/3 | 152 (47.5%) | 100.0% | 1 | 0u | 0.046 | 0.178 | 0.0324 |
+| `driftbridge_neuro_symbolic` | **3/3** | **3/3** | **0 (0.0%)** | **0.0%** | **0** | **5u** | **0.478** | **27.481** | **0.0165** |
 
 ---
 

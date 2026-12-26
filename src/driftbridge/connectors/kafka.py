@@ -78,6 +78,8 @@ class KafkaStreamProcessor:
         source_iri = str(body.get("source_iri") or self.default_source_iri or "")
         if not mapping_id or not source_iri:
             raise ValueError("Kafka record missing required mapping_id or source_iri.")
+        if "raw_value" not in body or body["raw_value"] is None or isinstance(body["raw_value"], bool):
+            raise ValueError("Kafka record missing valid non-boolean raw_value.")
 
         obs = SignalObservation(
             mapping_id=mapping_id,

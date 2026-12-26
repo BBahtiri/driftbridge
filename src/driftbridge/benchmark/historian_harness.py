@@ -483,6 +483,8 @@ def build_brick_historian_scenarios(
 ) -> list[DriftScenario]:
     """Construct 4 W3C Brick-ontology plant-historian scenarios using auto-discovered points & co-located refs."""
     points = parse_brick_turtle(brick_ttl if brick_ttl is not None else DEFAULT_BRICK_PLANT_TTL)
+    if not points:
+        raise ValueError("Brick graph contains no discoverable telemetry points.")
     by_id = {p.point_id: p for p in points}
 
     zone_pt = by_id.get("AHU_01_Zone_Temp") or points[0]

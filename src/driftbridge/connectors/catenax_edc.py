@@ -16,6 +16,10 @@ from driftbridge.connectors.base import ConnectorOutcome, SidecarTarget
 class EdcNegotiationError(RuntimeError):
     """Raised when EDC v3 catalog discovery, contract negotiation, or EDR acquisition fails."""
 
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
 
 @dataclass(frozen=True)
 class EndpointDataReference:
@@ -317,7 +321,8 @@ class CatenaXEdcConnector:
         resp = self._client.get(edr.endpoint, headers=headers)
         if resp.status_code >= 400:
             raise EdcNegotiationError(
-                f"EDC Data Plane aspect pull failed with HTTP {resp.status_code}."
+                f"EDC Data Plane aspect pull failed with HTTP {resp.status_code}.",
+                status_code=resp.status_code,
             )
         doc = resp.json()
         if not isinstance(doc, dict):
@@ -335,7 +340,15 @@ class CatenaXEdcConnector:
     ) -> tuple[ConnectorOutcome, dict[str, Any]]:
         """Pull SAMM Aspect via EDC v3, translate/quarantine via DriftBridge, and wrap consumer Aspect JSON."""
         edr = self.acquire_edr(binding, force_refresh=force_edr_refresh)
-        aspect_payload = self.fetch_aspect_payload(edr)
+        try:
+            aspect_payload = self.fetch_aspect_payload(edr)
+        except EdcNegotiationError as exc:
+            if not force_edr_refresh and exc.status_code in (401, 403):
+                self._edr_cache.pop(binding.asset_id, None)
+                edr = self.acquire_edr(binding, force_refresh=True)
+                aspect_payload = self.fetch_aspect_payload(edr)
+            else:
+                raise
         refs = dict(binding.reference_signals)
         if reference_signals:
             refs.update(reference_signals)

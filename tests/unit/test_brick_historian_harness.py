@@ -112,3 +112,11 @@ def test_default_brick_historian_benchmark_achieves_zero_corruption_and_zero_fal
     assert db.total_corrupted_plans == 0
     assert db.false_alarm_rate == 0.0
     assert db.total_unsafe_promotions == 0
+
+
+def test_empty_brick_turtle_raises_clean_value_error() -> None:
+    import pytest
+
+    with pytest.raises(ValueError, match="no discoverable telemetry points"):
+        build_brick_historian_scenarios("@prefix brick: <https://brickschema.org/schema/Brick#> .")
+

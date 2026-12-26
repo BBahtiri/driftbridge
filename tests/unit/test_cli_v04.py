@@ -79,3 +79,25 @@ def test_cli_connect_subcommands_expose_all_four_industrial_protocols() -> None:
         assert proto in root_help.output
         sub_help = runner.invoke(app, ["connect", proto, "--help"])
         assert sub_help.exit_code == 0, sub_help.output
+
+
+def test_cli_connect_kafka_rejects_identical_output_and_dlq_topics() -> None:
+    """Verifies connect kafka initializes HttpSidecarTarget cleanly and enforces distinct DLQ topic."""
+    res = runner.invoke(
+        app,
+        [
+            "connect",
+            "kafka",
+            "--input-topic",
+            "raw.cap",
+            "--output-topic",
+            "same.topic",
+            "--quarantine-topic",
+            "same.topic",
+            "--api-key",
+            "test-token",
+        ],
+    )
+    assert res.exit_code == 2
+    assert "must be distinct" in res.output
+

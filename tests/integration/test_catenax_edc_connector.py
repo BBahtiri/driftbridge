@@ -311,3 +311,65 @@ def test_catenax_edc_v3_fails_closed_on_terminated_negotiation() -> None:
     )
     with pytest.raises(EdcNegotiationError, match="TERMINATED"):
         connector.acquire_edr(binding)
+
+
+def test_catenax_edc_v3_refreshes_expired_edr_on_401() -> None:
+    """If a cached EDR token expires (HTTP 403), poll_binding renegotiates a fresh EDR once."""
+    state_box: dict[str, Any] = {
+        "catalog_calls": 0,
+        "negotiation_starts": 0,
+        "negotiation_polls": 0,
+        "edr_requests": 0,
+        "aspect_urn": "urn:samm:io.catenax.week_capacity:2.0.0#WeekCapacity",
+        "value": 700.0,
+        "unit": "{units}/wk",
+    }
+    edc_app = _create_mock_edc_v3_app(
+        api_key="edc-mgmt-test-key",
+        edr_token="Bearer fresh-edr-token",
+        state_box=state_box,
+    )
+    sidecar = DriftBridgeSidecar()
+    mid = "catenax:refresh-test"
+    sidecar.register_mapping(
+        MappingRecord(
+            mapping_id=mid,
+            source_iri="urn:samm:io.catenax.week_capacity#week_capacity",
+            target_iri="urn:oem:daily_capacity",
+            source_model_version="2.0.0",
+            source_unit="{units}/wk",
+            target_unit="{units}/d",
+            transform_expr="x / 7.0",
+        )
+    )
+    http_client = _build_sync_client_for_asgi(edc_app, base_url="http://edc.local")
+    connector = CatenaXEdcConnector(
+        management_url="http://edc.local/management",
+        target=InProcessSidecarTarget(sidecar),
+        api_key="edc-mgmt-test-key",
+        client=http_client,
+        negotiation_poll_interval_s=0.0,
+    )
+    binding = EdcAssetBinding(
+        mapping_id=mid,
+        asset_id="asset-week-capacity",
+        counter_party_address="http://provider-edc.local/api/v1/dsp",
+        counter_party_id="BPNL00000003SUPP",
+        property_name="week_capacity",
+        target_unit="{units}/d",
+    )
+    # Seed cache with an expired EDR token
+    connector._edr_cache[binding.asset_id] = EndpointDataReference(
+        transfer_process_id="tp-expired",
+        asset_id=binding.asset_id,
+        endpoint="http://edc.local/dataplane/aspect/week_capacity",
+        auth_key="Authorization",
+        auth_code="Bearer stale-expired-token",
+        agreement_id="agr-expired",
+    )
+    outcome, aspect = connector.poll_binding(binding)
+    assert outcome.quarantined is False
+    assert outcome.value == pytest.approx(100.0)
+    assert aspect["semanticStatus"] == "ACTIVE"
+    assert state_box["edr_requests"] == 1
+
