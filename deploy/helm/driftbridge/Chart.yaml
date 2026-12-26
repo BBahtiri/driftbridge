@@ -1,0 +1,19 @@
+apiVersion: v2
+name: driftbridge
+description: LCIM Level 5 runtime semantic-drift detection, quarantine (⊥), partial-disclosure A2A repair, and Steward Governance sidecar.
+type: application
+version: 0.5.0
+appVersion: "0.5.0"
+home: https://github.com/BBahtiri/driftbridge
+sources:
+  - https://github.com/BBahtiri/driftbridge
+keywords:
+  - digital-twins
+  - semantic-drift
+  - lcim-5
+  - oxigraph
+  - aas
+  - catena-x
+  - mcp
+maintainers:
+  - name: DriftBridge Contributors

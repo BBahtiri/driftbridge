@@ -1,0 +1,69 @@
+# Default values for DriftBridge production sidecar (StatefulSet + Oxigraph/SQLite WAL PVC).
+# Keep replicaCount=1 when using local RocksDB/SQLite WAL persistence.
+replicaCount: 1
+
+image:
+  repository: ghcr.io/bbahtiri/driftbridge
+  pullPolicy: IfNotPresent
+  tag: ""
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+service:
+  type: ClusterIP
+  port: 8000
+
+sidecar:
+  a2aEndpoint: ""
+  proposer: deterministic
+  anthropicModel: claude-haiku-5-5
+
+auth:
+  # Set to "required" in production and supply tokens via existingSecret or --set auth.apiTokens=...
+  mode: required
+  # Name of a pre-existing Kubernetes Secret containing DRIFTBRIDGE_API_TOKENS and DRIFTBRIDGE_PARTNER_SECRET
+  existingSecret: ""
+  # Only used when existingSecret is empty (never commit real production tokens to git!)
+  apiTokens: ""
+  partnerSecret: ""
+
+persistence:
+  enabled: true
+  storageClass: ""
+  accessModes:
+    - ReadWriteOnce
+  size: 5Gi
+
+metrics:
+  serviceMonitor:
+    enabled: false
+    interval: 15s
+    scrapeTimeout: 10s
+    labels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+
+securityContext:
+  runAsNonRoot: true
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 512Mi
+  limits:
+    cpu: 1000m
+    memory: 1Gi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
