@@ -7,6 +7,12 @@ from driftbridge.connectors.base import (
     OptionalDependencyError,
     SidecarTarget,
 )
+from driftbridge.connectors.catenax_edc import (
+    CatenaXEdcConnector,
+    EdcAssetBinding,
+    EdcNegotiationError,
+    EndpointDataReference,
+)
 from driftbridge.connectors.kafka import (
     AsyncKafkaDriftBridge,
     KafkaInboundRecord,
@@ -32,8 +38,12 @@ from driftbridge.connectors.opcua import (
 
 __all__ = [
     "AsyncKafkaDriftBridge",
+    "CatenaXEdcConnector",
     "ConnectorOutcome",
+    "EdcAssetBinding",
+    "EdcNegotiationError",
     "EmbeddedOpcUaPlantServer",
+    "EndpointDataReference",
     "HttpSidecarTarget",
     "InProcessSidecarTarget",
     "KafkaInboundRecord",
