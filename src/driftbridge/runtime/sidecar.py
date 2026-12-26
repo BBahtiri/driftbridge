@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -30,6 +31,7 @@ from driftbridge.negotiation.privacy_budget import (
 from driftbridge.registry.oxigraph_store import OxigraphMappingRegistry
 from driftbridge.repair.acceptance_gate import AcceptanceGate, GateVerdict, RepairDecision
 from driftbridge.repair.proposer import NeuroSymbolicRepairProposer, RepairProposer
+from driftbridge.runtime.state_store import SidecarStateStore
 
 
 class TranslationResponse(BaseModel):
@@ -61,8 +63,27 @@ class DriftBridgeSidecar:
         health_channel: MappingHealthChannel | None = None,
         partner_secret: str = "driftbridge-shared-secret",
         max_privacy_budget: int = 6,
+        data_dir: Path | str | None = None,
+        state_store: SidecarStateStore | None = None,
     ) -> None:
-        self.registry = registry or OxigraphMappingRegistry()
+        self._data_dir = Path(data_dir) if data_dir is not None else None
+        if self._data_dir is not None:
+            self._data_dir.mkdir(parents=True, exist_ok=True)
+        self._owns_registry = registry is None and self._data_dir is not None
+        if registry is not None:
+            self.registry = registry
+        elif self._data_dir is not None:
+            self.registry = OxigraphMappingRegistry(store_path=str(self._data_dir / "oxigraph"))
+        else:
+            self.registry = OxigraphMappingRegistry()
+
+        self._owns_state_store = state_store is None and self._data_dir is not None
+        self._state_store: SidecarStateStore | None = (
+            state_store
+            if state_store is not None
+            else (SidecarStateStore(self._data_dir / "state.db") if self._data_dir is not None else None)
+        )
+
         self.detector = detector or CrossSignalDriftDetector()
         self.negotiator = negotiator
         self.proposer = proposer or NeuroSymbolicRepairProposer()
@@ -75,6 +96,49 @@ class DriftBridgeSidecar:
         self._recent_post_drift: dict[str, deque[SignalObservation]] = {}
         self._pending_decisions: dict[str, RepairDecision] = {}
         self._last_recommended_scopes: dict[str, list[str]] = {}
+
+        self._hydrate_persistent_state()
+
+    def _hydrate_persistent_state(self) -> None:
+        """Restore persisted provenance, pending repairs, baselines, and health status on startup."""
+        for rec in self.registry.list_mappings():
+            self.health_channel.update_status(rec.mapping_id, rec.status)
+
+        if self._state_store is None:
+            return
+
+        self.registry.provenance.hydrate(self._state_store.load_provenance())
+        self.registry.provenance.set_on_event(self._state_store.append_provenance)
+
+        self._pending_decisions.update(self._state_store.load_pending_decisions())
+        for mid, obs_list in self._state_store.load_recent_observations().items():
+            self._recent_post_drift[mid] = deque(obs_list[-15:], maxlen=15)
+
+        for mid, snap in self._state_store.load_detector_baselines().items():
+            latest = self.registry.get_latest(mid)
+            is_non_active = latest is not None and latest.status != MappingStatus.ACTIVE
+            self.detector.restore_baseline_snapshot(snap, freeze=is_non_active)
+
+    def _persist_baseline(self, mapping_id: str) -> None:
+        if self._state_store is None:
+            return
+        snap = self.detector.get_baseline_snapshot(mapping_id)
+        if snap is not None:
+            self._state_store.save_detector_baseline(snap)
+
+    def _persist_recent_obs(self, mapping_id: str) -> None:
+        if self._state_store is None:
+            return
+        buf = self._recent_post_drift.get(mapping_id)
+        if buf is not None:
+            self._state_store.save_recent_observations(mapping_id, list(buf))
+
+    def close(self) -> None:
+        """Release SQLite and Oxigraph persistence resources cleanly."""
+        if self._state_store is not None and self._owns_state_store:
+            self._state_store.close()
+        if self._owns_registry:
+            self.registry.close()
 
     def register_mapping(self, record: MappingRecord, actor: str = "system") -> MappingRecord:
         stored = self.registry.register(record, actor=actor)
@@ -94,6 +158,10 @@ class DriftBridgeSidecar:
             if m.status
             in (MappingStatus.QUARANTINED, MappingStatus.PENDING_APPROVAL, MappingStatus.SUSPECT)
         ]
+
+    def list_pending_repairs(self) -> dict[str, RepairDecision]:
+        """Return a snapshot of all repair candidates currently awaiting human steward approval."""
+        return dict(self._pending_decisions)
 
     def inspect_provenance(self, mapping_id: str) -> list[ProvenanceRecord]:
         return self.registry.provenance.list_events(entity_prefix=mapping_id)
@@ -115,6 +183,7 @@ class DriftBridgeSidecar:
         if latest.status != MappingStatus.ACTIVE:
             buf = self._recent_post_drift.setdefault(obs.mapping_id, deque(maxlen=15))
             buf.append(obs)
+            self._persist_recent_obs(obs.mapping_id)
             self.health_channel.update_status(obs.mapping_id, latest.status)
             reason = f"Mapping is currently {latest.status.value}; failing closed with ⊥."
             sentinel = UnknownSemanticValue(
@@ -169,6 +238,7 @@ class DriftBridgeSidecar:
                 )
             else:
                 self.health_channel.update_status(obs.mapping_id, MappingStatus.ACTIVE)
+                self._persist_baseline(obs.mapping_id)
                 action = (
                     "PHYSICAL_DISRUPTION_OBSERVED"
                     if detection.classification == DriftClassification.PHYSICAL_DISRUPTION
@@ -210,6 +280,8 @@ class DriftBridgeSidecar:
         post_buf = self._recent_post_drift.setdefault(obs.mapping_id, deque(maxlen=15))
         post_buf.clear()
         post_buf.append(obs)
+        self._persist_recent_obs(obs.mapping_id)
+        self._persist_baseline(obs.mapping_id)
         self._last_recommended_scopes[obs.mapping_id] = list(detection.recommended_scopes)
 
         sentinel = UnknownSemanticValue(
@@ -326,9 +398,12 @@ class DriftBridgeSidecar:
                 reason="; ".join(decision.reasons),
             )
             self.detector.rebaseline(mapping_id, preserve_mapped_baseline=True)
+            self._persist_baseline(mapping_id)
             if not _defer_health_recovery:
                 self.health_channel.update_status(mapping_id, promoted.status)
             self._pending_decisions.pop(mapping_id, None)
+            if self._state_store is not None:
+                self._state_store.delete_pending_decision(mapping_id)
         elif decision.verdict == GateVerdict.ESCALATE_HUMAN and decision.prospective_record is not None:
             self.registry.transition_status(
                 mapping_id,
@@ -338,6 +413,8 @@ class DriftBridgeSidecar:
             )
             self.health_channel.update_status(mapping_id, MappingStatus.PENDING_APPROVAL)
             self._pending_decisions[mapping_id] = decision
+            if self._state_store is not None:
+                self._state_store.save_pending_decision(mapping_id, decision)
         else:
             self.registry.transition_status(
                 mapping_id,
@@ -360,12 +437,17 @@ class DriftBridgeSidecar:
             reason=f"Approved by steward {steward!r}",
         )
         self.detector.rebaseline(mapping_id, preserve_mapped_baseline=True)
+        self._persist_baseline(mapping_id)
         self.health_channel.update_status(mapping_id, promoted.status)
         self._pending_decisions.pop(mapping_id, None)
+        if self._state_store is not None:
+            self._state_store.delete_pending_decision(mapping_id)
         return promoted
 
     def reject_repair(self, mapping_id: str, steward: str, reason: str) -> MappingRecord:
         self._pending_decisions.pop(mapping_id, None)
+        if self._state_store is not None:
+            self._state_store.delete_pending_decision(mapping_id)
         rec = self.registry.transition_status(
             mapping_id,
             MappingStatus.QUARANTINED,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import uuid
 from datetime import datetime
 from typing import Any
@@ -39,11 +40,19 @@ class OxigraphMappingRegistry:
     """Versioned semantic mapping registry storing SSSOM + RDF 1.2 reifiers + PROV-O in Oxigraph."""
 
     def __init__(self, store_path: str | None = None) -> None:
-        self._store = ox.Store(store_path) if store_path else ox.Store()
+        self._store_path = store_path
+        self._store: ox.Store | None = ox.Store(store_path) if store_path else ox.Store()
         self._records: dict[str, dict[int, MappingRecord]] = {}
         self.provenance = ProvenanceLogger()
         if store_path is not None:
             self._hydrate_from_store()
+
+    def close(self) -> None:
+        """Flush and release the underlying Oxigraph/RocksDB store lock cleanly."""
+        if self._store is not None:
+            with contextlib.suppress(Exception):
+                self._store.flush()
+            self._store = None
 
     def register(self, record: MappingRecord, actor: str = "system") -> MappingRecord:
         versions = self._records.setdefault(record.mapping_id, {})
