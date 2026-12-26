@@ -7,13 +7,14 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel
 
 from driftbridge import __version__
 from driftbridge.core.models import MappingRecord, MappingStatus, SignalObservation
 from driftbridge.runtime.auth import AuthManager, AuthRole
 from driftbridge.runtime.sidecar import DriftBridgeSidecar
+from driftbridge.runtime.steward_ui import render_steward_console_html
 from driftbridge.runtime.telemetry import PROMETHEUS_CONTENT_TYPE, resolve_traceparent
 
 
@@ -57,6 +58,10 @@ def create_sidecar_app(
         response: Response = await call_next(request)
         response.headers["traceparent"] = tp
         return response
+
+    @app.get("/ui", response_class=HTMLResponse)
+    def steward_console_ui() -> HTMLResponse:
+        return HTMLResponse(content=render_steward_console_html())
 
     @app.get("/health")
     def health() -> dict[str, Any]:
@@ -117,6 +122,21 @@ def create_sidecar_app(
     def list_quarantined(request: Request) -> list[dict[str, Any]]:
         auth.enforce(request, AuthRole.VIEWER)
         return [m.model_dump(mode="json") for m in sidecar.list_quarantined_mappings()]
+
+    @app.get("/repairs/pending")
+    def list_pending_repairs(request: Request) -> list[dict[str, Any]]:
+        auth.enforce(request, AuthRole.VIEWER)
+        items: list[dict[str, Any]] = []
+        for mid, decision in sidecar.list_pending_repairs().items():
+            cur = sidecar.get_mapping_status(mid)
+            items.append(
+                {
+                    "mapping_id": mid,
+                    "current_record": cur.model_dump(mode="json") if cur is not None else None,
+                    "decision": decision.model_dump(mode="json"),
+                }
+            )
+        return items
 
     @app.post("/repairs/{mapping_id:path}/request")
     def request_repair(mapping_id: str, request: Request) -> dict[str, Any]:
