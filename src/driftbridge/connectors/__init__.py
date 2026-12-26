@@ -35,6 +35,12 @@ from driftbridge.connectors.opcua import (
     OpcUaNodeBinding,
     map_opcua_eu_to_ucum,
 )
+from driftbridge.connectors.sparkplug_proto import (
+    SparkplugDataType,
+    SparkplugProtobufError,
+    decode_sparkplug_payload,
+    encode_sparkplug_payload,
+)
 
 __all__ = [
     "AsyncKafkaDriftBridge",
@@ -58,8 +64,12 @@ __all__ = [
     "SparkplugAliasEntry",
     "SparkplugBirthCache",
     "SparkplugBridgeProcessor",
+    "SparkplugDataType",
     "SparkplugMetricBinding",
+    "SparkplugProtobufError",
     "SparkplugTopic",
+    "decode_sparkplug_payload",
+    "encode_sparkplug_payload",
     "map_opcua_eu_to_ucum",
     "parse_sparkplug_topic",
 ]

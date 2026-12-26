@@ -7,11 +7,15 @@ import threading
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from driftbridge.connectors.base import OptionalDependencyError, SidecarTarget
+from driftbridge.connectors.sparkplug_proto import (
+    decode_sparkplug_payload,
+    encode_sparkplug_payload,
+)
 from driftbridge.core.models import SignalObservation, utc_now
 
 
@@ -131,7 +135,7 @@ class MqttOutboundMessage:
 
 
 class SparkplugBridgeProcessor:
-    """Pure-Python Sparkplug B codec & processor translating MQTT payloads through DriftBridge."""
+    """Pure-Python Sparkplug B codec & processor (JSON & binary Protobuf) translating MQTT payloads through DriftBridge."""
 
     def __init__(
         self,
@@ -139,10 +143,12 @@ class SparkplugBridgeProcessor:
         target: SidecarTarget,
         bindings: list[SparkplugMetricBinding],
         birth_cache: SparkplugBirthCache | None = None,
+        output_format: Literal["auto", "json", "protobuf"] = "auto",
     ) -> None:
         self.target = target
         self.bindings = list(bindings)
         self.birth_cache = birth_cache or SparkplugBirthCache()
+        self.output_format = output_format
 
     def process_message(
         self,
@@ -152,7 +158,8 @@ class SparkplugBridgeProcessor:
         auto_repair: bool = True,
     ) -> list[MqttOutboundMessage]:
         parsed_topic = parse_sparkplug_topic(topic)
-        doc = json.loads(payload.decode("utf-8"))
+        is_json_wire = payload.lstrip()[:1] == b"{"
+        doc = json.loads(payload.decode("utf-8")) if is_json_wire else decode_sparkplug_payload(payload)
         if not isinstance(doc, dict):
             return []
 
@@ -169,7 +176,11 @@ class SparkplugBridgeProcessor:
             if isinstance(ts_ms, (int, float)) and not isinstance(ts_ms, bool)
             else utc_now()
         )
-        traceparent = doc.get("traceparent") if isinstance(doc.get("traceparent"), str) else None
+        traceparent = (
+            doc.get("traceparent")
+            if isinstance(doc.get("traceparent"), str)
+            else (doc.get("uuid") if isinstance(doc.get("uuid"), str) else None)
+        )
 
         resolved_values: dict[str, float | str] = {}
         resolved_units: dict[str, str | None] = {}
@@ -184,6 +195,11 @@ class SparkplugBridgeProcessor:
                 continue
             resolved_values[name] = val if isinstance(val, str) else float(val)
             resolved_units[name] = unit
+
+        emit_protobuf = (
+            self.output_format == "protobuf"
+            or (self.output_format == "auto" and not is_json_wire)
+        )
 
         outbound: list[MqttOutboundMessage] = []
         for binding in self.bindings:
@@ -205,43 +221,83 @@ class SparkplugBridgeProcessor:
                 reference_signals=refs,
             )
             outcome = self.target.translate(obs, auto_repair=auto_repair, traceparent=traceparent)
-            if outcome.quarantined or outcome.value is None:
-                metric_out: dict[str, Any] = {
-                    "name": binding.metric_name,
-                    "value": None,
-                    "is_null": True,
-                    "quality": "BAD_SEMANTIC_DRIFT",
-                    "properties": {
-                        "semantic_status": "QUARANTINED_BOTTOM",
-                        "symbol": "⊥",
-                        "mapping_id": outcome.mapping_id,
-                        "mapping_version": outcome.mapping_version,
-                        "sentinel": outcome.sentinel_json_ld,
-                    },
-                }
+            if emit_protobuf:
+                if outcome.quarantined or outcome.value is None:
+                    proto_metric: dict[str, Any] = {
+                        "name": binding.metric_name,
+                        "timestamp": int(obs_ts.timestamp() * 1000),
+                        "is_null": True,
+                        "value": None,
+                        "properties": {
+                            "quality": "BAD_SEMANTIC_DRIFT",
+                            "semantic_status": "QUARANTINED_BOTTOM",
+                            "symbol": "⊥",
+                            "mapping_id": outcome.mapping_id,
+                            "mapping_version": str(outcome.mapping_version),
+                            "traceparent": outcome.traceparent or "",
+                        },
+                    }
+                else:
+                    proto_metric = {
+                        "name": binding.metric_name,
+                        "timestamp": int(obs_ts.timestamp() * 1000),
+                        "is_null": False,
+                        "value": outcome.value,
+                        "properties": {
+                            "quality": "GOOD",
+                            "semantic_status": outcome.status.value,
+                            "mapping_id": outcome.mapping_id,
+                            "mapping_version": str(outcome.mapping_version),
+                            "traceparent": outcome.traceparent or "",
+                        },
+                    }
+                encoded_payload = encode_sparkplug_payload(
+                    {
+                        "timestamp": int(obs_ts.timestamp() * 1000),
+                        "uuid": outcome.traceparent,
+                        "metrics": [proto_metric],
+                    }
+                )
             else:
-                metric_out = {
-                    "name": binding.metric_name,
-                    "value": outcome.value,
-                    "is_null": False,
-                    "quality": "GOOD",
-                    "properties": {
-                        "semantic_status": outcome.status.value,
-                        "mapping_id": outcome.mapping_id,
-                        "mapping_version": outcome.mapping_version,
-                    },
-                }
+                if outcome.quarantined or outcome.value is None:
+                    metric_out: dict[str, Any] = {
+                        "name": binding.metric_name,
+                        "value": None,
+                        "is_null": True,
+                        "quality": "BAD_SEMANTIC_DRIFT",
+                        "properties": {
+                            "semantic_status": "QUARANTINED_BOTTOM",
+                            "symbol": "⊥",
+                            "mapping_id": outcome.mapping_id,
+                            "mapping_version": outcome.mapping_version,
+                            "sentinel": outcome.sentinel_json_ld,
+                        },
+                    }
+                else:
+                    metric_out = {
+                        "name": binding.metric_name,
+                        "value": outcome.value,
+                        "is_null": False,
+                        "quality": "GOOD",
+                        "properties": {
+                            "semantic_status": outcome.status.value,
+                            "mapping_id": outcome.mapping_id,
+                            "mapping_version": outcome.mapping_version,
+                        },
+                    }
 
-            out_doc = {
-                "timestamp": int(obs_ts.timestamp() * 1000),
-                "traceparent": outcome.traceparent,
-                "source_topic": topic,
-                "metrics": [metric_out],
-            }
+                out_doc = {
+                    "timestamp": int(obs_ts.timestamp() * 1000),
+                    "traceparent": outcome.traceparent,
+                    "source_topic": topic,
+                    "metrics": [metric_out],
+                }
+                encoded_payload = json.dumps(out_doc).encode("utf-8")
+
             outbound.append(
                 MqttOutboundMessage(
                     topic=binding.output_topic,
-                    payload=json.dumps(out_doc).encode("utf-8"),
+                    payload=encoded_payload,
                     quarantined=outcome.quarantined,
                 )
             )
