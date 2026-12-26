@@ -66,6 +66,28 @@ class CrossSignalDriftDetector:
             return None
         return buf.frozen_snapshot or buf.build_snapshot()
 
+    def restore_baseline_snapshot(
+        self,
+        snapshot: BaselineSnapshot,
+        *,
+        freeze: bool = False,
+    ) -> None:
+        """Hydrate detector baseline buffers & locked anchors from persisted state after sidecar restart."""
+        buf = self._get_buffer(snapshot.mapping_id)
+        n_fill = max(self._min_baseline_points, min(snapshot.sample_count, buf.window_size))
+        buf.mapped_values = deque([snapshot.mapped_median] * n_fill)
+        if n_fill >= 3 and snapshot.mapped_mad > 0.0:
+            buf.mapped_values[0] = snapshot.mapped_median - snapshot.mapped_mad
+            buf.mapped_values[-1] = snapshot.mapped_median + snapshot.mapped_mad
+        buf.ref_ratios = {}
+        buf.anchor_ref_ratios = {}
+        for ref_name, ratio in snapshot.ref_ratios.items():
+            buf.ref_ratios[ref_name] = deque([ratio] * n_fill)
+            sigma = snapshot.ref_ratio_sigmas.get(ref_name, max(0.015 * abs(ratio), 1e-6))
+            buf.anchor_ref_ratios[ref_name] = (ratio, sigma)
+        buf.reset_cusum()
+        buf.frozen_snapshot = snapshot if freeze else None
+
     def rebaseline(self, mapping_id: str, preserve_mapped_baseline: bool = True) -> None:
         """Reset raw buffers and CUSUM state after mapping promotion."""
         buf = self._buffers.get(mapping_id)

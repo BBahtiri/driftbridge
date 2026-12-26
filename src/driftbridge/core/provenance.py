@@ -58,8 +58,21 @@ class ProvenanceRecord(BaseModel):
 class ProvenanceLogger:
     """Append-only PROV-O provenance log with RDF 1.1 Turtle and EcosystemEnvelope export."""
 
-    def __init__(self) -> None:
+    def __init__(self, on_event: Any = None) -> None:
         self._events: list[ProvenanceRecord] = []
+        self._seen_ids: set[str] = set()
+        self._on_event = on_event
+
+    def set_on_event(self, callback: Any) -> None:
+        """Attach a persistence hook invoked for every newly recorded provenance event."""
+        self._on_event = callback
+
+    def hydrate(self, records: list[ProvenanceRecord]) -> None:
+        """Restore persisted provenance records on sidecar startup without re-emitting hooks."""
+        for rec in records:
+            if rec.activity_iri not in self._seen_ids:
+                self._events.append(rec)
+                self._seen_ids.add(rec.activity_iri)
 
     def record_event(
         self,
@@ -89,6 +102,9 @@ class ProvenanceLogger:
             details=payload,
         )
         self._events.append(rec)
+        self._seen_ids.add(rec.activity_iri)
+        if self._on_event is not None:
+            self._on_event(rec)
         return rec
 
     def list_events(self, entity_prefix: str | None = None) -> list[ProvenanceRecord]:

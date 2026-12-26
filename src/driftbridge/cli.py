@@ -135,13 +135,81 @@ def sidecar_serve(
     partner_secret: Annotated[
         str, typer.Option("--partner-secret", help="Partner HMAC verification secret")
     ] = "driftbridge-shared-secret",
+    data_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--data-dir",
+            help="Persistent directory for Oxigraph RDF 1.2 store and SQLite WAL state (or DRIFTBRIDGE_DATA_DIR)",
+        ),
+    ] = None,
+    auth_mode: Annotated[
+        str | None,
+        typer.Option(
+            "--auth-mode",
+            help="RBAC auth mode: 'disabled' (default) or 'required' (or DRIFTBRIDGE_AUTH_MODE)",
+        ),
+    ] = None,
+    proposer: Annotated[
+        str,
+        typer.Option(
+            "--proposer",
+            help="Repair proposer backend: 'deterministic' (default) or 'anthropic'",
+        ),
+    ] = "deterministic",
+    anthropic_model: Annotated[
+        str,
+        typer.Option("--anthropic-model", help="Anthropic model ID when --proposer=anthropic"),
+    ] = "claude-haiku-5-5",
 ) -> None:
-    """Start the DriftBridge HTTP sidecar server."""
+    """Start the DriftBridge HTTP sidecar server (REST API, Steward UI at /ui, Prometheus /metrics)."""
+    from driftbridge.runtime.auth import AuthManager
+
     endpoint = a2a_endpoint or os.environ.get("DRIFTBRIDGE_A2A_ENDPOINT")
     secret = os.environ.get("DRIFTBRIDGE_PARTNER_SECRET", partner_secret)
+    resolved_data_dir = data_dir or (
+        Path(os.environ["DRIFTBRIDGE_DATA_DIR"])
+        if os.environ.get("DRIFTBRIDGE_DATA_DIR")
+        else None
+    )
+    proposer_mode = os.environ.get("DRIFTBRIDGE_PROPOSER", proposer).strip().lower()
+
+    try:
+        auth_mgr = AuthManager.from_env(auth_mode_override=auth_mode)
+    except ValueError as exc:
+        console.print(f"[red]Authentication configuration error:[/red] {exc}")
+        raise typer.Exit(code=2) from exc
+
+    repair_proposer = None
+    if proposer_mode == "anthropic":
+        from driftbridge.repair.llm_proposer import (
+            AnthropicLLMRepairProposer,
+            AnthropicMessagesClient,
+            load_anthropic_api_key,
+        )
+
+        api_key = load_anthropic_api_key()
+        if not api_key:
+            console.print(
+                "[red]ANTHROPIC_API_KEY not found in environment or ~/.config/driftbridge/anthropic.env.[/red]"
+            )
+            raise typer.Exit(code=1)
+        repair_proposer = AnthropicLLMRepairProposer(
+            AnthropicMessagesClient(api_key=api_key, model=anthropic_model)
+        )
+    elif proposer_mode != "deterministic":
+        console.print(
+            f"[red]Invalid --proposer value {proposer_mode!r}. Use 'deterministic' or 'anthropic'.[/red]"
+        )
+        raise typer.Exit(code=2)
+
     negotiator = A2ASemanticNegotiator(endpoint_url=endpoint) if endpoint else None
-    sidecar = DriftBridgeSidecar(negotiator=negotiator, partner_secret=secret)
-    fastapi_app = create_sidecar_app(sidecar)
+    sidecar = DriftBridgeSidecar(
+        negotiator=negotiator,
+        proposer=repair_proposer,
+        partner_secret=secret,
+        data_dir=resolved_data_dir,
+    )
+    fastapi_app = create_sidecar_app(sidecar, auth_manager=auth_mgr, close_on_shutdown=True)
     uvicorn.run(fastapi_app, host=host, port=port)
 
 

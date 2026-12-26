@@ -124,22 +124,24 @@ Reproduced directly via `driftbridge bench run --seeds 3` across **22 scenarios*
 
 *\*Across all 54 positive semantic-drift runs (`18 × 3`), `driftbridge_neuro_symbolic` produces **0 semantic-mapping corruptions**. The `1 ± 0.5` entry is the irreducible raw-sensor 4% Gaussian outlier exceeding `10%` on negative control `S17` where the exact mapping is untouched (identical to `static_mapping` on `S17`).*
 
-### 2. Live Anthropic API Ablation (`claude-haiku-5-5`, 22 Scenarios)
+### 2. Live Anthropic API Cross-Model Ablation (`claude-haiku-5-5` & `claude-sonnet-5-6`, 22 Scenarios)
 
-Reproduced live via `driftbridge bench run --live-anthropic --anthropic-model claude-haiku-5-5`, comparing live `claude-haiku-5-5` (adaptive thinking enabled) running **unconstrained** (`anthropic_llm_unconstrained`) vs. plugged **inside** DriftBridge's deterministic gate (`anthropic_llm_with_driftbridge_gate`) vs. zero-token deterministic `driftbridge_neuro_symbolic`:
+Reproduced live via `driftbridge bench run --live-anthropic --anthropic-model <model>`, comparing frontier thinking models running **unconstrained** (`anthropic_llm_unconstrained`) vs. plugged **inside** DriftBridge's deterministic gate (`anthropic_llm_with_driftbridge_gate`) vs. zero-token deterministic `driftbridge_neuro_symbolic`:
 
 | Strategy | Detected | Repaired | Safe Holds (`⊥`) | Mean TTD | Mean TTR | Corrupted Plans | False-Alarm Rate | Unsafe Promotions | Max Disclosure | p50 Step (ms) | p99 Step (ms) | Mean RL Error | LLM Tokens |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `static_mapping` | 0/18 | 0/16 | 0/2 | — | — | 1512 (82.2%) | 0.0% | 0 | 0u | 0.054 | 1.809 | 0.1901 | 0 |
-| `unconstrained_llm_repair` (heuristic) | 16/18 | 14/16 | 0/2 | 0.00 | 1.00 | 406 (22.1%) | 75.0% | 5 | 0u | 0.055 | 1.984 | 0.0783 | 0 |
+| `static_mapping` | 0/18 | 0/16 | 0/2 | — | — | 1512 (82.2%) | 0.0% | 0 | 0u | 0.053 | 0.249 | 0.1901 | 0 |
+| `unconstrained_llm_repair` (heuristic) | 16/18 | 14/16 | 0/2 | 0.00 | 1.00 | 406 (22.1%) | 75.0% | 5 | 0u | 0.061 | 1.963 | 0.0783 | 0 |
 | `anthropic_llm_unconstrained` (`claude-haiku-5-5`) | 17/18 | 14/16 | 0/2 | 0.24 | 1.14 | 154 (8.4%) | 0.0% | 2 | 0u | 0.057 | 2,480.851 | 0.0178 | 27,952 |
+| `anthropic_llm_unconstrained` (`claude-sonnet-5-6`) | 17/18 | 13/16 | 0/2 | 0.24 | 1.15 | 234 (12.7%) | 0.0% | 2 | 0u | 0.056 | 1,471.626 | 0.0179 | 20,976 |
 | `anthropic_llm_with_driftbridge_gate` (`claude-haiku-5-5`) | **18/18** | 15/16 | **2/2** | **0.33** | 1.93 | **1 (0.1%)\*** | **0.0%** | **0** | **5u** | 0.429 | 5,546.120 | 0.0166 | 42,041 |
-| `driftbridge_neuro_symbolic` (zero-token) | **18/18** | **16/16** | **2/2** | **0.33** | **2.00** | **1 (0.1%)\*** | **0.0%** | **0** | **5u** | **0.428** | **28.865** | **0.0164** | **0** |
+| `anthropic_llm_with_driftbridge_gate` (`claude-sonnet-5-6`) | **18/18** | **16/16** | **2/2** | **0.33** | **2.00** | **1 (0.1%)\*** | **0.0%** | **0** | **5u** | 0.480 | 2,462.259 | **0.0164** | 35,075 |
+| `driftbridge_neuro_symbolic` (zero-token) | **18/18** | **16/16** | **2/2** | **0.33** | **2.00** | **1 (0.1%)\*** | **0.0%** | **0** | **5u** | **0.464** | **27.102** | **0.0164** | **0** |
 
 **Key Ablation Takeaways:**
-- **Why LLMs alone are not enough:** Even a frontier thinking model (`claude-haiku-5-5`) running unconstrained still suffered **154 corrupted plans (8.4%)** (`80` on `S05` conceptual boundary shift without A2A disclosure, `71` on `S16` creeping drift missed without CUSUM, `2` on `S12` during unquarantined TTD) and **2 unsafe promotions** on quarantine-hold scenarios (`S15` Byzantine lying partner, `S19` partner offline).
-- **Why DriftBridge's deterministic gate works with LLMs:** Plugging live `claude-haiku-5-5` into `AnthropicLLMRepairProposer` behind DriftBridge's `AcceptanceGate` (`Valid_sem ∧ Safe_op ∧ Evidence ≥ η`) cut semantic corruptions from **154 → 0**, eliminated all unsafe promotions (**2 → 0**), rejected the Byzantine `{units}/(4.h)` lie on `S15` and an imprecise LLM empirical fit on `S11` safely into `⊥`, and spent **0 LLM tokens** on all 4 negative controls and `S19`.
-- **VLDB 2026 Structure-Boundary Rule in practice:** Deterministic `driftbridge_neuro_symbolic` achieves **16/16** repaired, **2/2** safe holds, **0** unsafe promotions, and **0.0%** false alarms at **192× lower p99 step latency** (`28.87 ms` vs `5,546.12 ms`) and **0 LLM tokens**.
+- **Why LLMs alone are not enough:** Even frontier thinking models (`claude-haiku-5-5` and `claude-sonnet-5-6`) running unconstrained suffered **154–234 corrupted plans (8.4–12.7%)** (`S05` conceptual boundary shift: 80, `S07` IRI collision on Sonnet: 80, `S16` creeping drift missed without CUSUM: 71, `S12` unquarantined TTD: 2) and **2 unsafe promotions** on quarantine-hold scenarios (`S15` Byzantine lying partner, `S19` partner offline).
+- **Why DriftBridge's deterministic gate works with LLMs:** Plugging `claude-sonnet-5-6` into `AnthropicLLMRepairProposer` behind DriftBridge's `AcceptanceGate` (`Valid_sem ∧ Safe_op ∧ Evidence ≥ η`) achieved a perfect **18/18 detected, 16/16 repaired, 2/2 safe holds, 0 semantic corruptions, 0 unsafe promotions, 0.0% false alarms**—and on `claude-haiku-5-5` safely rejected an imprecise LLM empirical fit on `S11` into `⊥` with 0 corruptions.
+- **VLDB 2026 Structure-Boundary Rule in practice:** Deterministic `driftbridge_neuro_symbolic` matches `claude-sonnet-5-6` + DriftBridge (**16/16** repaired, **2/2** safe holds, **0** unsafe promotions, **0.0%** false alarms) at **91× lower p99 step latency** (`27.10 ms` vs `2,462.26 ms`) and **0 LLM tokens**.
 
 ### 3. Per-Scenario Breakdown (`driftbridge_neuro_symbolic`, 22 Scenarios)
 
@@ -170,27 +172,41 @@ Reproduced live via `driftbridge bench run --live-anthropic --anthropic-model cl
 
 ---
 
-## Multi-Company Docker Compose Federation
+## Production Sidecar, Steward Governance UI & Observability (`v0.3.0`)
 
-Launch the 3-container federation (`supplier-aas:8001`, `driftbridge-sidecar:8000`, `assembler-scheduler:8002`):
+Start the persistent sidecar locally (RBAC is **off by default** for local dev and activates when `DRIFTBRIDGE_AUTH_MODE=required` or `DRIFTBRIDGE_API_TOKENS` are configured):
+
+```bash
+# Local dev sidecar with crash-safe Oxigraph + SQLite WAL persistence
+driftbridge sidecar serve --data-dir ./sidecar_data --a2a-endpoint http://localhost:8001/a2a
+
+# Production mode with RBAC tokens & optional Anthropic repair proposer
+DRIFTBRIDGE_AUTH_MODE=required \
+DRIFTBRIDGE_API_TOKENS="viewer:v1:tok-v,operator:svc:tok-o,steward:alice:tok-s" \
+driftbridge sidecar serve --data-dir /data --proposer deterministic
+```
+
+- **Crash-Safe Persistence (`--data-dir`):** Stores Oxigraph RDF 1.2 mappings in `<data-dir>/oxigraph/` and pending steward approvals, PROV-O audit history, detector baselines, and post-drift observations in `<data-dir>/state.db` (SQLite WAL). Restarting mid-approval preserves `PENDING_APPROVAL` tickets and continues failing closed to `⊥`.
+- **RBAC & Tamper-Evident Steward Receipts:** Constant-time token verification (`Authorization: Bearer` or `X-API-Key`) enforcing `viewer` / `operator` / `steward` / `admin` roles. Audited steward identity is derived strictly from the verified token and written to PROV-O with an HMAC-SHA256 `approval_receipt`.
+- **Steward Governance Console (`GET /ui`):** Zero-CDN interactive dashboard displaying KPIs, pending repair diffs (`Valid_sem`, `Safe_op`, `Evidence`), one-click Approve/Reject, PROV-O lineage inspection, and live Prometheus metrics.
+- **Observability (`GET /metrics` + `traceparent`):** Zero-dependency Prometheus text exposition (`driftbridge_observations_total`, `driftbridge_quarantines_total`, `driftbridge_repairs_total`, `driftbridge_disclosure_units_total`, `driftbridge_step_latency_ms` histogram, gauges) plus W3C `traceparent` header propagation into every `EcosystemEnvelope`.
+
+---
+
+## Multi-Company Docker Compose Pilot (AAS + Catena-X SAMM + Live Restart)
+
+Launch the 3-container federation (`supplier-aas:8001`, `driftbridge-sidecar:8000` with persistent volume + RBAC + `/ui` + `/metrics`, `assembler-scheduler:8002`) and run the automated 9-step live end-to-end verification (including a live `driftbridge-sidecar` restart mid-approval):
 
 ```bash
 docker compose -f docker/docker-compose.yml up --build -d
 
-# 1. Bootstrap initial shift-based capacity mapping
-curl -X POST http://localhost:8002/bootstrap
+# Run automated 9-step E2E pilot (AAS + Catena-X SAMM + negative control + boundary escalation + live container restart + RBAC steward approval + /ui + /metrics)
+python docker/smoke_pilot.py
 
-# 2. Warm baseline with 10 normal ticks
-for i in $(seq 1 10); do curl -s -X POST http://localhost:8002/tick | jq .action,.scheduled_units; done
+# Or open the Steward Governance Console in your browser:
+# http://localhost:8000/ui  (Steward token: pilot-steward-token)
 
-# 3. Inject unannounced shift-to-hour semantic drift on Company A Supplier
-curl -X POST http://localhost:8001/inject-drift -H "Content-Type: application/json" -d '{"mode":"shift_to_hour"}'
-
-# 4. Next tick fails closed with ⊥ (SAFE_HOLD_ON_BOTTOM), negotiates via A2A, validates SHACL+UCUM, promotes v2!
-curl -s -X POST http://localhost:8002/tick | jq .
-
-# 5. Following tick resumes normal planning on v2 (80.0 scheduled units)!
-curl -s -X POST http://localhost:8002/tick | jq .
+docker compose -f docker/docker-compose.yml down -v
 ```
 
 ---

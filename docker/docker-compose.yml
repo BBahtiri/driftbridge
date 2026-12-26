@@ -10,9 +10,9 @@ services:
       - "8001:8001"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health')"]
-      interval: 5s
+      interval: 3s
       timeout: 3s
-      retries: 10
+      retries: 15
 
   driftbridge-sidecar:
     build:
@@ -29,10 +29,17 @@ services:
         "8000",
         "--a2a-endpoint",
         "http://supplier-aas:8001/a2a",
+        "--data-dir",
+        "/data",
       ]
     environment:
       DRIFTBRIDGE_A2A_ENDPOINT: "http://supplier-aas:8001/a2a"
       DRIFTBRIDGE_PARTNER_SECRET: "${DRIFTBRIDGE_PARTNER_SECRET:-driftbridge-shared-secret}"
+      DRIFTBRIDGE_DATA_DIR: "/data"
+      DRIFTBRIDGE_AUTH_MODE: "${DRIFTBRIDGE_AUTH_MODE:-required}"
+      DRIFTBRIDGE_API_TOKENS: "${DRIFTBRIDGE_API_TOKENS:-viewer:pilot-viewer:pilot-viewer-token,operator:assembler-svc:pilot-operator-token,steward:alice-steward:pilot-steward-token,admin:pilot-admin:pilot-admin-token}"
+    volumes:
+      - sidecar_data:/data
     ports:
       - "8000:8000"
     depends_on:
@@ -40,9 +47,9 @@ services:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
-      interval: 5s
+      interval: 3s
       timeout: 3s
-      retries: 10
+      retries: 15
 
   assembler-scheduler:
     build:
@@ -52,6 +59,7 @@ services:
     environment:
       SUPPLIER_URL: "http://supplier-aas:8001"
       SIDECAR_URL: "http://driftbridge-sidecar:8000"
+      DRIFTBRIDGE_OPERATOR_TOKEN: "${DRIFTBRIDGE_OPERATOR_TOKEN:-pilot-operator-token}"
     ports:
       - "8002:8002"
     depends_on:
@@ -59,6 +67,9 @@ services:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8002/health')"]
-      interval: 5s
+      interval: 3s
       timeout: 3s
-      retries: 10
+      retries: 15
+
+volumes:
+  sidecar_data:
