@@ -6,13 +6,15 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 
 from driftbridge import __version__
 from driftbridge.core.models import MappingRecord, MappingStatus, SignalObservation
 from driftbridge.runtime.auth import AuthManager, AuthRole
 from driftbridge.runtime.sidecar import DriftBridgeSidecar
+from driftbridge.runtime.telemetry import PROMETHEUS_CONTENT_TYPE, resolve_traceparent
 
 
 class _ApprovalRequest(BaseModel):
@@ -48,6 +50,14 @@ def create_sidecar_app(
         lifespan=_lifespan,
     )
 
+    @app.middleware("http")
+    async def _traceparent_middleware(request: Request, call_next: Any) -> Response:
+        tp = resolve_traceparent(request.headers.get("traceparent"))
+        request.state.traceparent = tp
+        response: Response = await call_next(request)
+        response.headers["traceparent"] = tp
+        return response
+
     @app.get("/health")
     def health() -> dict[str, Any]:
         return {
@@ -57,7 +67,16 @@ def create_sidecar_app(
             "mappings_total": len(sidecar.list_mappings()),
             "quarantined_count": len(sidecar.list_quarantined_mappings()),
             "pending_approvals": len(sidecar.list_pending_repairs()),
+            "metrics": sidecar.metrics.snapshot_summary(),
         }
+
+    @app.get("/metrics")
+    def prometheus_metrics(request: Request) -> PlainTextResponse:
+        auth.enforce(request, AuthRole.VIEWER)
+        return PlainTextResponse(
+            content=sidecar.render_prometheus_metrics(),
+            media_type=PROMETHEUS_CONTENT_TYPE,
+        )
 
     @app.get("/mappings")
     def list_mappings(
@@ -87,8 +106,9 @@ def create_sidecar_app(
         auto_repair: bool = True,
     ) -> dict[str, Any]:
         auth.enforce(request, AuthRole.OPERATOR)
+        tp = getattr(request.state, "traceparent", None)
         try:
-            resp = sidecar.process_observation(obs, auto_repair=auto_repair)
+            resp = sidecar.process_observation(obs, auto_repair=auto_repair, traceparent=tp)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return resp.model_dump(mode="json")

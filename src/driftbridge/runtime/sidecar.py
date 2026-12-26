@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections import deque
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,7 @@ from driftbridge.registry.oxigraph_store import OxigraphMappingRegistry
 from driftbridge.repair.acceptance_gate import AcceptanceGate, GateVerdict, RepairDecision
 from driftbridge.repair.proposer import NeuroSymbolicRepairProposer, RepairProposer
 from driftbridge.runtime.state_store import SidecarStateStore
+from driftbridge.runtime.telemetry import SidecarMetrics
 
 
 class TranslationResponse(BaseModel):
@@ -65,6 +67,7 @@ class DriftBridgeSidecar:
         max_privacy_budget: int = 6,
         data_dir: Path | str | None = None,
         state_store: SidecarStateStore | None = None,
+        metrics: SidecarMetrics | None = None,
     ) -> None:
         self._data_dir = Path(data_dir) if data_dir is not None else None
         if self._data_dir is not None:
@@ -89,6 +92,7 @@ class DriftBridgeSidecar:
         self.proposer = proposer or NeuroSymbolicRepairProposer()
         self.acceptance_gate = acceptance_gate or AcceptanceGate()
         self.health_channel = health_channel or MappingHealthChannel(recovery_cooldown_steps=0)
+        self.metrics = metrics or SidecarMetrics()
         self._partner_secret = partner_secret
         self._max_privacy_budget = max_privacy_budget
         self._evaluator = SafeTransformEvaluator()
@@ -169,12 +173,26 @@ class DriftBridgeSidecar:
     def get_health_channel(self) -> MappingHealthChannel:
         return self.health_channel
 
+    def render_prometheus_metrics(self) -> str:
+        """Render current Prometheus metrics including live mapping status gauges."""
+        counts: dict[str, int] = {}
+        for rec in self.registry.list_mappings():
+            key = rec.status.value
+            counts[key] = counts.get(key, 0) + 1
+        return self.metrics.render_prometheus(
+            status_counts=counts,
+            pending_approvals=len(self._pending_decisions),
+        )
+
     def process_observation(
         self,
         obs: SignalObservation,
         auto_repair: bool = True,
         budget: PrivacyBudgetTracker | None = None,
+        *,
+        traceparent: str | None = None,
     ) -> TranslationResponse:
+        t0 = time.perf_counter()
         latest = self.registry.get_latest(obs.mapping_id)
         if latest is None:
             raise KeyError(f"Mapping {obs.mapping_id!r} is not registered.")
@@ -197,6 +215,9 @@ class DriftBridgeSidecar:
                 action="EMIT_QUARANTINE_SENTINEL",
                 details={"mapping_id": obs.mapping_id, "status": latest.status.value},
             )
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self.metrics.record_observation(DriftClassification.DRIFT_CONFIRMED.value, elapsed_ms)
+            self.metrics.record_quarantine(obs.mapping_id)
             return TranslationResponse(
                 mapping_id=obs.mapping_id,
                 mapping_version=latest.version,
@@ -211,7 +232,9 @@ class DriftBridgeSidecar:
                 ),
                 repair_decision=self._pending_decisions.get(obs.mapping_id),
                 disclosure_units_used=0,
-                provenance_envelope=self.registry.provenance.to_envelope(prov),
+                provenance_envelope=self.registry.provenance.to_envelope(
+                    prov, traceparent=traceparent
+                ),
             )
 
         detection = self.detector.observe(latest, obs)
@@ -254,6 +277,8 @@ class DriftBridgeSidecar:
                         "classification": detection.classification.value,
                     },
                 )
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                self.metrics.record_observation(detection.classification.value, elapsed_ms)
                 return TranslationResponse(
                     mapping_id=obs.mapping_id,
                     mapping_version=latest.version,
@@ -264,7 +289,9 @@ class DriftBridgeSidecar:
                     detection=detection,
                     repair_decision=None,
                     disclosure_units_used=0,
-                    provenance_envelope=self.registry.provenance.to_envelope(prov),
+                    provenance_envelope=self.registry.provenance.to_envelope(
+                        prov, traceparent=traceparent
+                    ),
                 )
 
         # DRIFT_CONFIRMED or SUSPECT -> Quarantine immediately & emit ⊥ for this step!
@@ -313,6 +340,7 @@ class DriftBridgeSidecar:
             ) as exc:
                 # Fail closed to ⊥ on partner/network/budget failures (Critical #4)
                 repair_error = str(exc)
+                self.metrics.record_repair("ERROR", disclosure_units=tracker.spent - spent_before)
                 self.registry.provenance.record_event(
                     entity_iri=quarantined_rec.resource_iri,
                     agent_iri="driftbridge-sidecar",
@@ -334,6 +362,9 @@ class DriftBridgeSidecar:
                 "repair_error": repair_error,
             },
         )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.metrics.record_observation(detection.classification.value, elapsed_ms)
+        self.metrics.record_quarantine(obs.mapping_id)
         # Always fail-closed (⊥) on the drift-detection step itself; promoted v2 serves t+1!
         return TranslationResponse(
             mapping_id=obs.mapping_id,
@@ -345,7 +376,9 @@ class DriftBridgeSidecar:
             detection=detection,
             repair_decision=decision,
             disclosure_units_used=disclosure_used,
-            provenance_envelope=self.registry.provenance.to_envelope(prov),
+            provenance_envelope=self.registry.provenance.to_envelope(
+                prov, traceparent=traceparent
+            ),
         )
 
     def request_repair(
@@ -362,6 +395,7 @@ class DriftBridgeSidecar:
             raise KeyError(f"Unknown mapping_id: {mapping_id!r}")
 
         tracker = budget or PrivacyBudgetTracker(max_budget=self._max_privacy_budget)
+        spent_before = tracker.spent
         raw_scopes = list(self._last_recommended_scopes.get(mapping_id) or ["unit", "time_base"])
         # Minimal-disclosure optimization: avoid spending time_base on non-rate dimensionless/scalar units
         if (
@@ -424,6 +458,10 @@ class DriftBridgeSidecar:
             )
             self.health_channel.update_status(mapping_id, MappingStatus.QUARANTINED)
 
+        self.metrics.record_repair(
+            decision.verdict.value,
+            disclosure_units=tracker.spent - spent_before,
+        )
         return decision
 
     def approve_repair(self, mapping_id: str, steward: str) -> MappingRecord:
@@ -463,6 +501,7 @@ class DriftBridgeSidecar:
         self._pending_decisions.pop(mapping_id, None)
         if self._state_store is not None:
             self._state_store.delete_pending_decision(mapping_id)
+        self.metrics.record_steward_action("approve")
         return promoted
 
     def reject_repair(self, mapping_id: str, steward: str, reason: str) -> MappingRecord:
@@ -497,4 +536,5 @@ class DriftBridgeSidecar:
             },
         )
         self.health_channel.update_status(mapping_id, MappingStatus.QUARANTINED)
+        self.metrics.record_steward_action("reject")
         return rec
