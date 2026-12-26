@@ -26,8 +26,12 @@ app = typer.Typer(
 )
 bench_app = typer.Typer(help="Run and export DriftBench-L5 federated benchmark evaluations.")
 sidecar_app = typer.Typer(help="Run the DriftBridge HTTP sidecar server.")
+connect_app = typer.Typer(
+    help="Bridge industrial OT/IT protocols (OPC UA, MQTT/Sparkplug B, Kafka, Catena-X EDC) to a DriftBridge sidecar."
+)
 app.add_typer(bench_app, name="bench")
 app.add_typer(sidecar_app, name="sidecar")
+app.add_typer(connect_app, name="connect")
 
 console = Console()
 
@@ -299,3 +303,360 @@ def bench_run(
         md_out.parent.mkdir(parents=True, exist_ok=True)
         md_out.write_text(runner.render_markdown(report), encoding="utf-8")
         console.print(f"[cyan]Wrote Markdown report:[/cyan] {md_out}")
+
+
+def _parse_kv_pairs(items: list[str] | None, *, flag_name: str) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    for entry in items or []:
+        if "=" not in entry:
+            console.print(f"[red]Invalid {flag_name} value {entry!r}; expected KEY=VALUE.[/red]")
+            raise typer.Exit(code=2)
+        k, v = entry.split("=", 1)
+        parsed[k.strip()] = v.strip()
+    return parsed
+
+
+@bench_app.command("historian")
+def bench_historian(
+    brick_ttl: Annotated[
+        Path | None,
+        typer.Option("--brick-ttl", help="Optional W3C Brick Schema .ttl file (defaults to built-in HVAC plant)"),
+    ] = None,
+    csv_path: Annotated[
+        Path | None,
+        typer.Option("--csv", help="Optional local plant-historian / BATS CSV file to replay"),
+    ] = None,
+    value_col: Annotated[
+        str, typer.Option("--value-col", help="Numeric value column name in --csv mode")
+    ] = "value",
+    ref_col: Annotated[
+        list[str] | None,
+        typer.Option("--ref-col", help="Co-located reference column name(s) in --csv mode (repeatable)"),
+    ] = None,
+    source_unit: Annotated[
+        str, typer.Option("--source-unit", help="Source UCUM unit code in --csv mode")
+    ] = "Cel",
+    inject_drift: Annotated[
+        str,
+        typer.Option(
+            "--inject-drift",
+            help="Controlled drift injected in --csv mode: degC_to_degF, kW_to_W, shift_to_hour, or none",
+        ),
+    ] = "degC_to_degF",
+    drift_step: Annotated[
+        int | None, typer.Option("--drift-step", help="Step index for drift onset in --csv mode")
+    ] = None,
+    seeds: Annotated[
+        int, typer.Option("--seeds", min=1, help="Number of random seeds in Brick suite mode")
+    ] = 1,
+    json_out: Annotated[
+        Path | None, typer.Option("--json-out", help="Write full JSON benchmark report")
+    ] = None,
+    md_out: Annotated[
+        Path | None, typer.Option("--md-out", help="Write Markdown leaderboard report")
+    ] = None,
+) -> None:
+    """Run the W3C Brick Schema / plant-historian semantic-drift benchmark suite (or replay a local CSV)."""
+    from driftbridge.benchmark.historian_harness import (
+        parse_brick_turtle,
+        run_csv_historian_benchmark,
+        run_historian_benchmark,
+    )
+    from driftbridge.benchmark.runner import DriftBenchRunner
+
+    if csv_path is not None:
+        resolved_unit = source_unit
+        resolved_iri: str | None = None
+        if brick_ttl is not None:
+            pts = {p.point_id: p for p in parse_brick_turtle(brick_ttl)}
+            if value_col in pts:
+                resolved_iri = pts[value_col].iri
+                if pts[value_col].ucum_unit:
+                    resolved_unit = pts[value_col].ucum_unit
+        try:
+            report = run_csv_historian_benchmark(
+                csv_path=csv_path,
+                value_col=value_col,
+                ref_cols=ref_col,
+                source_unit=resolved_unit,
+                inject_drift=inject_drift,
+                drift_step=drift_step,
+                source_iri=resolved_iri,
+            )
+        except ValueError as exc:
+            console.print(f"[red]Historian CSV replay error:[/red] {exc}")
+            raise typer.Exit(code=2) from exc
+    else:
+        report = run_historian_benchmark(brick_ttl=brick_ttl, seeds=seeds)
+
+    renderer = DriftBenchRunner(scenarios=[])
+    console.print(renderer.render_rich_table(report))
+
+    if json_out is not None:
+        json_out.parent.mkdir(parents=True, exist_ok=True)
+        json_out.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+        console.print(f"[cyan]Wrote JSON report:[/cyan] {json_out}")
+    if md_out is not None:
+        md_out.parent.mkdir(parents=True, exist_ok=True)
+        md_out.write_text(renderer.render_markdown(report), encoding="utf-8")
+        console.print(f"[cyan]Wrote Markdown report:[/cyan] {md_out}")
+
+
+@connect_app.command("opcua")
+def connect_opcua(
+    endpoint: Annotated[str, typer.Option("--endpoint", help="OPC UA server URL (opc.tcp://...)")],
+    mapping_id: Annotated[str, typer.Option("--mapping-id", help="Registered DriftBridge mapping ID")],
+    source_node: Annotated[str, typer.Option("--source-node", help="OPC UA source variable NodeId")],
+    source_iri: Annotated[str, typer.Option("--source-iri", help="Semantic source IRI")],
+    sidecar_url: Annotated[
+        str, typer.Option("--sidecar-url", help="DriftBridge HTTP sidecar base URL")
+    ] = "http://localhost:8000",
+    api_key: Annotated[
+        str | None, typer.Option("--api-key", help="Optional sidecar X-API-Key (or DRIFTBRIDGE_API_KEY)")
+    ] = None,
+    target_node: Annotated[
+        str | None, typer.Option("--target-node", help="Optional OPC UA consumer target NodeId")
+    ] = None,
+    status_node: Annotated[
+        str | None, typer.Option("--status-node", help="Optional OPC UA semantic status String NodeId")
+    ] = None,
+    ref_node: Annotated[
+        list[str] | None,
+        typer.Option("--ref-node", help="Reference node binding as NAME=NODE_ID (repeatable)"),
+    ] = None,
+    interval: Annotated[float, typer.Option("--interval", help="Polling interval in seconds")] = 1.0,
+    max_ticks: Annotated[
+        int | None, typer.Option("--max-ticks", help="Stop after N polls (default: run continuously)")
+    ] = None,
+) -> None:
+    """Bridge OPC UA PLC/SCADA variables through DriftBridge with BadDataUnavailable ⊥ safety."""
+    import asyncio
+
+    from driftbridge.connectors.base import HttpSidecarTarget, OptionalDependencyError
+    from driftbridge.connectors.opcua import OpcUaConnector, OpcUaNodeBinding
+
+    refs = _parse_kv_pairs(ref_node, flag_name="--ref-node")
+    resolved_key = api_key or os.environ.get("DRIFTBRIDGE_API_KEY")
+    binding = OpcUaNodeBinding(
+        mapping_id=mapping_id,
+        source_node_id=source_node,
+        source_iri=source_iri,
+        target_node_id=target_node,
+        status_node_id=status_node,
+        reference_nodes=refs,
+    )
+
+    async def _run() -> None:
+        with HttpSidecarTarget(sidecar_url, api_token=resolved_key) as target:
+            connector = OpcUaConnector(endpoint_url=endpoint, bindings=[binding], target=target)
+            async with connector:
+                await connector.run_loop(interval_s=interval, max_ticks=max_ticks)
+
+    try:
+        asyncio.run(_run())
+    except OptionalDependencyError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=2) from exc
+
+
+@connect_app.command("mqtt")
+def connect_mqtt(
+    topic: Annotated[
+        list[str], typer.Option("--topic", help="Sparkplug B / MQTT subscribe topic (repeatable)")
+    ],
+    output_topic: Annotated[str, typer.Option("--output-topic", help="Outbound MQTT topic")],
+    mapping_id: Annotated[str, typer.Option("--mapping-id", help="Registered DriftBridge mapping ID")],
+    metric_name: Annotated[str, typer.Option("--metric-name", help="Sparkplug B metric name")],
+    source_iri: Annotated[str, typer.Option("--source-iri", help="Semantic source IRI")],
+    broker_host: Annotated[str, typer.Option("--broker-host", help="MQTT broker hostname")] = "localhost",
+    broker_port: Annotated[int, typer.Option("--broker-port", help="MQTT broker TCP port")] = 1883,
+    sidecar_url: Annotated[
+        str, typer.Option("--sidecar-url", help="DriftBridge HTTP sidecar base URL")
+    ] = "http://localhost:8000",
+    api_key: Annotated[
+        str | None, typer.Option("--api-key", help="Optional sidecar X-API-Key (or DRIFTBRIDGE_API_KEY)")
+    ] = None,
+    ref_metric: Annotated[
+        list[str] | None,
+        typer.Option("--ref-metric", help="Reference metric binding as REF_KEY=METRIC_NAME (repeatable)"),
+    ] = None,
+    duration: Annotated[
+        float | None, typer.Option("--duration", help="Optional run duration in seconds before exit")
+    ] = None,
+) -> None:
+    """Bridge MQTT / Sparkplug B telemetry through DriftBridge with null-quality ⊥ safety."""
+    import time
+
+    from driftbridge.connectors.base import HttpSidecarTarget, OptionalDependencyError
+    from driftbridge.connectors.mqtt_sparkplug import (
+        MqttSparkplugConnector,
+        SparkplugBridgeProcessor,
+        SparkplugMetricBinding,
+    )
+
+    refs = _parse_kv_pairs(ref_metric, flag_name="--ref-metric")
+    resolved_key = api_key or os.environ.get("DRIFTBRIDGE_API_KEY")
+    binding = SparkplugMetricBinding(
+        mapping_id=mapping_id,
+        metric_name=metric_name,
+        source_iri=source_iri,
+        output_topic=output_topic,
+        reference_metrics=refs,
+    )
+    try:
+        with HttpSidecarTarget(sidecar_url, api_token=resolved_key) as target:
+            processor = SparkplugBridgeProcessor(target=target, bindings=[binding])
+            connector = MqttSparkplugConnector(
+                broker_host=broker_host,
+                broker_port=broker_port,
+                subscribe_topics=list(topic),
+                processor=processor,
+            )
+            with connector:
+                console.print(
+                    f"[green]Connected MQTT Sparkplug bridge[/green] {broker_host}:{broker_port} -> {output_topic}"
+                )
+                if duration is not None:
+                    time.sleep(duration)
+                else:
+                    while True:
+                        time.sleep(0.5)
+    except KeyboardInterrupt:
+        pass
+    except OptionalDependencyError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=2) from exc
+
+
+@connect_app.command("kafka")
+def connect_kafka(
+    input_topic: Annotated[str, typer.Option("--input-topic", help="Inbound raw Kafka topic")],
+    output_topic: Annotated[str, typer.Option("--output-topic", help="Clean translated Kafka topic")],
+    quarantine_topic: Annotated[
+        str, typer.Option("--quarantine-topic", help="Isolated ⊥ Dead-Letter Kafka topic")
+    ],
+    bootstrap_servers: Annotated[
+        str, typer.Option("--bootstrap-servers", help="Kafka/Redpanda bootstrap servers")
+    ] = "localhost:19092",
+    group_id: Annotated[
+        str, typer.Option("--group-id", help="Kafka consumer group ID")
+    ] = "driftbridge-kafka-bridge",
+    sidecar_url: Annotated[
+        str, typer.Option("--sidecar-url", help="DriftBridge HTTP sidecar base URL")
+    ] = "http://localhost:8000",
+    api_key: Annotated[
+        str | None, typer.Option("--api-key", help="Optional sidecar X-API-Key (or DRIFTBRIDGE_API_KEY)")
+    ] = None,
+    default_mapping_id: Annotated[
+        str | None, typer.Option("--default-mapping-id", help="Fallback mapping ID if absent in payload")
+    ] = None,
+    default_source_iri: Annotated[
+        str | None, typer.Option("--default-source-iri", help="Fallback source IRI if absent in payload")
+    ] = None,
+    max_records: Annotated[
+        int, typer.Option("--max-records", help="Maximum records to process in this batch run")
+    ] = 100,
+) -> None:
+    """Bridge Apache Kafka / Redpanda topics through DriftBridge with strict Quarantine DLQ isolation."""
+    import asyncio
+
+    from driftbridge.connectors.base import HttpSidecarTarget, OptionalDependencyError
+    from driftbridge.connectors.kafka import AsyncKafkaDriftBridge, KafkaStreamProcessor
+
+    resolved_key = api_key or os.environ.get("DRIFTBRIDGE_API_KEY")
+
+    async def _run() -> None:
+        with HttpSidecarTarget(sidecar_url, api_token=resolved_key) as target:
+            processor = KafkaStreamProcessor(
+                target=target,
+                output_topic=output_topic,
+                quarantine_topic=quarantine_topic,
+                default_mapping_id=default_mapping_id,
+                default_source_iri=default_source_iri,
+            )
+            bridge = AsyncKafkaDriftBridge(
+                bootstrap_servers=bootstrap_servers,
+                input_topic=input_topic,
+                group_id=group_id,
+                processor=processor,
+            )
+            async with bridge:
+                routed = await bridge.run_batch(max_records=max_records)
+                console.print(
+                    f"[green]Routed {len(routed)} Kafka records[/green] "
+                    f"(clean={sum(not r.quarantined for r in routed)}, "
+                    f"dlq={sum(r.quarantined for r in routed)})"
+                )
+
+    try:
+        asyncio.run(_run())
+    except (OptionalDependencyError, ValueError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=2) from exc
+
+
+@connect_app.command("edc")
+def connect_edc(
+    management_url: Annotated[str, typer.Option("--management-url", help="EDC v3 Management API base URL")],
+    mapping_id: Annotated[str, typer.Option("--mapping-id", help="Registered DriftBridge mapping ID")],
+    asset_id: Annotated[str, typer.Option("--asset-id", help="Provider EDC catalog asset ID")],
+    counter_party_address: Annotated[
+        str, typer.Option("--counter-party-address", help="Provider DSP endpoint URL")
+    ],
+    counter_party_id: Annotated[str, typer.Option("--counter-party-id", help="Provider Catena-X BPNL")],
+    property_name: Annotated[str, typer.Option("--property-name", help="SAMM 2.2.0 Aspect property name")],
+    target_unit: Annotated[str, typer.Option("--target-unit", help="Target canonical UCUM unit")],
+    edc_api_key: Annotated[
+        str | None, typer.Option("--edc-api-key", help="EDC Management API key (or DRIFTBRIDGE_EDC_API_KEY)")
+    ] = None,
+    sidecar_url: Annotated[
+        str, typer.Option("--sidecar-url", help="DriftBridge HTTP sidecar base URL")
+    ] = "http://localhost:8000",
+    api_key: Annotated[
+        str | None, typer.Option("--api-key", help="Optional sidecar X-API-Key (or DRIFTBRIDGE_API_KEY)")
+    ] = None,
+    interval: Annotated[float, typer.Option("--interval", help="Polling interval in seconds")] = 5.0,
+    max_ticks: Annotated[int, typer.Option("--max-ticks", help="Number of EDC Data Plane polls")] = 1,
+) -> None:
+    """Bridge Catena-X EDC v3 SAMM 2.2.0 Aspects through DriftBridge with ⊥ quarantine wrapping."""
+    import json
+    import time
+
+    from driftbridge.connectors.base import HttpSidecarTarget
+    from driftbridge.connectors.catenax_edc import (
+        CatenaXEdcConnector,
+        EdcAssetBinding,
+        EdcNegotiationError,
+    )
+
+    resolved_key = api_key or os.environ.get("DRIFTBRIDGE_API_KEY")
+    resolved_edc_key = edc_api_key or os.environ.get("DRIFTBRIDGE_EDC_API_KEY")
+    binding = EdcAssetBinding(
+        mapping_id=mapping_id,
+        asset_id=asset_id,
+        counter_party_address=counter_party_address,
+        counter_party_id=counter_party_id,
+        property_name=property_name,
+        target_unit=target_unit,
+    )
+    try:
+        with (
+            HttpSidecarTarget(sidecar_url, api_token=resolved_key) as target,
+            CatenaXEdcConnector(
+                management_url=management_url,
+                target=target,
+                api_key=resolved_edc_key,
+            ) as connector,
+        ):
+            for tick in range(max_ticks):
+                outcome, consumer_aspect = connector.poll_binding(binding)
+                console.print(
+                    json.dumps(
+                        {"tick": tick, "quarantined": outcome.quarantined, "aspect": consumer_aspect}
+                    )
+                )
+                if tick + 1 < max_ticks:
+                    time.sleep(interval)
+    except EdcNegotiationError as exc:
+        console.print(f"[red]EDC negotiation error:[/red] {exc}")
+        raise typer.Exit(code=2) from exc
